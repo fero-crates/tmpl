@@ -1,0 +1,126 @@
+use tmpl::Template;
+
+#[derive(Template)]
+#[template(source = r#"<p>{{ name }}</p><p>{{ html | safe }}</p>"#)]
+struct EscapeTest<'a> {
+    name: &'a str,
+    html: &'a str,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"{% if n == 0 %}zero{% else if n == 1 %}one{% elif n == 2 %}two{% else %}many({{ n }}){% endif %}"#
+)]
+struct IfTest {
+    n: usize,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"{% for (i, v) in vals.iter().enumerate() %}{% if i > 0 %},{% endif %}{{ i }}={{ v | upper }}{% endfor %}"#
+)]
+struct ForFilterTest {
+    vals: Vec<String>,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"{% match opt %}{% when Some(v) %}some:{{ v | trim | lower }}{% when None %}none{% endmatch %}"#
+)]
+struct MatchTest<'a> {
+    opt: Option<&'a str>,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"{% let x = a + b %}sum={{ x }}; raw={% raw %}{{ not_interpolated }} {% if %}{% endraw %}; json="{{ msg | json }}""#
+)]
+struct LetRawJsonTest<'a> {
+    a: i32,
+    b: i32,
+    msg: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "templates/greeting.html")]
+struct FileTemplate<'a> {
+    title: &'a str,
+    user: &'a str,
+    admin: bool,
+    items: &'a [&'a str],
+}
+
+#[derive(Template)]
+#[template(source = "plain: {{ text }}", escape = "none")]
+struct PlainText<'a> {
+    text: &'a str,
+}
+
+#[test]
+fn html_auto_escape_and_safe() {
+    let t = EscapeTest {
+        name: "<script>alert(\"x\" & 'y')</script>",
+        html: "<b>bold</b>",
+    };
+    assert_eq!(
+        t.render(),
+        "<p>&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;</p><p><b>bold</b></p>"
+    );
+}
+
+#[test]
+fn if_else_if_elif_else() {
+    assert_eq!(IfTest { n: 0 }.render(), "zero");
+    assert_eq!(IfTest { n: 1 }.render(), "one");
+    assert_eq!(IfTest { n: 2 }.render(), "two");
+    assert_eq!(IfTest { n: 9 }.render(), "many(9)");
+}
+
+#[test]
+fn for_loop_and_filters() {
+    let t = ForFilterTest {
+        vals: vec!["a".to_string(), "bc".to_string()],
+    };
+    assert_eq!(t.render(), "0=A,1=BC");
+}
+
+#[test]
+fn match_arms_and_chained_filters() {
+    assert_eq!(MatchTest { opt: Some("  HeLLo  ") }.render(), "some:hello");
+    assert_eq!(MatchTest { opt: None }.render(), "none");
+}
+
+#[test]
+fn let_raw_and_json_filter() {
+    let t = LetRawJsonTest {
+        a: 10,
+        b: 32,
+        msg: "a\"b\n<c>",
+    };
+    assert_eq!(
+        t.render(),
+        "sum=42; raw={{ not_interpolated }} {% if %}; json=\"a\\\"b\\n\\u003cc\\u003e\""
+    );
+}
+
+#[test]
+fn external_file_template_and_ws_trim() {
+    let t = FileTemplate {
+        title: "Fero <Docs>",
+        user: "Alice",
+        admin: true,
+        items: &["one", "two & three"],
+    };
+    let out = t.render();
+    assert!(out.contains("<title>Fero &lt;Docs&gt;</title>"));
+    assert!(out.contains("<h1>Hello, Alice!</h1>"));
+    assert!(out.contains("<span class=\"badge\">Admin</span>"));
+    assert!(out.contains("<li>one</li><li>two &amp; three</li>"));
+    assert!(!out.contains("Page header comment"));
+}
+
+#[test]
+fn escape_none_mode() {
+    let t = PlainText { text: "<a>&b" };
+    assert_eq!(t.render(), "plain: <a>&b");
+}

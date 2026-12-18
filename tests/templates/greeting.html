@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<head><title>{{ title }}</title></head>
+<body>
+{# Page header comment -#}
+<h1>Hello, {{ user }}!</h1>
+{% if admin -%}
+<span class="badge">Admin</span>
+{%- else -%}
+<span class="badge">Guest</span>
+{%- endif %}
+<ul>
+{% for item in items.iter() -%}
+<li>{{ item }}</li>
+{%- endfor %}
+</ul>
+</body>
+</html>

@@ -1,0 +1,322 @@
+//! Compile-time derive macro `#[derive(Template)]`.
+
+use std::macros::{Code, Error, FromAttrs, TypeInfo, read_file};
+
+use crate::parse::{Node, parse};
+
+#[derive(FromAttrs)]
+struct TemplateAttrs {
+    source: Option<String>,
+    path: Option<String>,
+    escape: Option<String>,
+}
+
+/// Derives [`Template`](crate::Template) for a struct annotated with
+/// `#[template(source = "...")]` or `#[template(path = "...")]`.
+#[derive_macro(Template, attrs = [template])]
+pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
+    if t.is_enum() {
+        return Err(Error::at(
+            t,
+            "#[derive(Template)] is only supported on structs",
+        ));
+    }
+    let attrs: TemplateAttrs = t.parse_attrs("template")?;
+    let (src, default_html) = match (&attrs.source, &attrs.path) {
+        (Some(_), Some(_)) => {
+            return Err(Error::at(
+                t,
+                "#[template(...)] accepts either `source` or `path`, not both",
+            ));
+        }
+        (Some(s), None) => (s.clone(), true),
+        (None, Some(p)) => {
+            let text = read_file(p.as_str())?;
+            let is_html = p.ends_with(".html")
+                || p.ends_with(".htm")
+                || p.ends_with(".xml")
+                || p.ends_with(".svg");
+            (text, is_html)
+        }
+        (None, None) => {
+            return Err(Error::at(
+                t,
+                "#[derive(Template)] requires `#[template(source = \"...\")]` or `#[template(path = \"...\")]`",
+            ));
+        }
+    };
+    let html_escape = match &attrs.escape {
+        Some(mode) => {
+            if mode == "html" {
+                true
+            } else if mode == "none" {
+                false
+            } else {
+                return Err(Error::at(
+                    t,
+                    format!("unknown escape mode `{}` (expected \"html\" or \"none\")", mode)
+                        .as_str(),
+                ));
+            }
+        }
+        None => default_html,
+    };
+
+    let nodes = parse(src.as_str()).map_err(|msg| Error::at(t, msg.as_str()))?;
+    let static_hint = estimate_size(&nodes);
+
+    let mut body = String::new();
+    if static_hint > 0 {
+        body.push_str(format!("        __tmpl_out.reserve({});\n", static_hint).as_str());
+    }
+    // Bind struct fields in local scope so templates can write either `{{ name
+    // }}` or `{{ self.name }}`.
+    for f in t.fields().iter() {
+        let fname = f.ident().to_string();
+        let ty_txt = f.ty().text();
+        let ty_trim = ty_txt.trim();
+        let copy_like = is_copy_binding(ty_trim);
+        if copy_like {
+            body.push_str(format!("        let {} = self.{};\n", fname, fname).as_str());
+        } else {
+            body.push_str(format!("        let {} = &self.{};\n", fname, fname).as_str());
+        }
+        body.push_str(format!("        let _ = &{};\n", fname).as_str());
+    }
+
+    emit_nodes(&nodes, html_escape, 2, &mut body).map_err(|msg| Error::at(t, msg.as_str()))?;
+
+    let method = format!(
+        "fn render_into(&self, __tmpl_out: &mut ::std::string::String) {{\n{}    }}",
+        body
+    );
+    Ok(t.impl_for("::tmpl::Template", Code::from_text(method.as_str())))
+}
+
+fn is_copy_binding(ty: &str) -> bool {
+    if ty.starts_with("&") {
+        return true;
+    }
+    matches!(
+        ty,
+        "bool"
+            | "char"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+    )
+}
+
+fn estimate_size(nodes: &Vec<Node>) -> usize {
+    let mut n = 0usize;
+    for node in nodes.iter() {
+        match node {
+            Node::Lit(s) => n += s.len(),
+            Node::Expr { .. } => n += 16,
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                if let Some((_, b)) = branches.first() {
+                    n += estimate_size(b);
+                } else {
+                    n += estimate_size(else_body);
+                }
+            }
+            Node::For { body, .. } => n += estimate_size(body) * 2,
+            Node::Match { arms, .. } => {
+                if let Some((_, b)) = arms.first() {
+                    n += estimate_size(b);
+                }
+            }
+            Node::Let { .. } => {}
+        }
+    }
+    n
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    let mut k = 0;
+    while k < depth {
+        out.push_str("    ");
+        k += 1;
+    }
+}
+
+fn quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn emit_nodes(
+    nodes: &Vec<Node>,
+    default_html: bool,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    for node in nodes.iter() {
+        match node {
+            Node::Lit(s) => {
+                push_indent(out, depth);
+                out.push_str("__tmpl_out.push_str(");
+                out.push_str(quote_str(s.as_str()).as_str());
+                out.push_str(");\n");
+            }
+            Node::Expr { expr, filters } => {
+                emit_expr(expr.as_str(), filters, default_html, depth, out)?;
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                for (i, (cond, body)) in branches.iter().enumerate() {
+                    push_indent(out, depth);
+                    if i == 0 {
+                        out.push_str(format!("if {} {{\n", cond).as_str());
+                    } else {
+                        out.push_str(format!("}} else if {} {{\n", cond).as_str());
+                    }
+                    emit_nodes(body, default_html, depth + 1, out)?;
+                }
+                if else_body.len() > 0 {
+                    push_indent(out, depth);
+                    out.push_str("} else {\n");
+                    emit_nodes(else_body, default_html, depth + 1, out)?;
+                }
+                push_indent(out, depth);
+                out.push_str("}\n");
+            }
+            Node::For { pat, iter, body } => {
+                push_indent(out, depth);
+                out.push_str(format!("for {} in {} {{\n", pat, iter).as_str());
+                emit_nodes(body, default_html, depth + 1, out)?;
+                push_indent(out, depth);
+                out.push_str("}\n");
+            }
+            Node::Match { expr, arms } => {
+                push_indent(out, depth);
+                out.push_str(format!("match {} {{\n", expr).as_str());
+                for (pat, body) in arms.iter() {
+                    push_indent(out, depth + 1);
+                    out.push_str(format!("{} => {{\n", pat).as_str());
+                    emit_nodes(body, default_html, depth + 2, out)?;
+                    push_indent(out, depth + 1);
+                    out.push_str("}\n");
+                }
+                push_indent(out, depth);
+                out.push_str("}\n");
+            }
+            Node::Let { stmt } => {
+                push_indent(out, depth);
+                out.push_str(format!("{};\n", stmt).as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_expr(
+    expr: &str,
+    filters: &Vec<String>,
+    default_html: bool,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    if filters.len() == 0 {
+        push_indent(out, depth);
+        if default_html {
+            out.push_str(format!("::tmpl::write_display(__tmpl_out, &({}));\n", expr).as_str());
+        } else {
+            out.push_str(format!("::tmpl::write_display_raw(__tmpl_out, &({}));\n", expr).as_str());
+        }
+        return Ok(());
+    }
+    // Fast path for single `| safe` or `| escape` / `| e` or `| json`.
+    if filters.len() == 1 {
+        let f = filters[0].as_str();
+        if f == "safe" {
+            push_indent(out, depth);
+            out.push_str(format!("::tmpl::write_display_raw(__tmpl_out, &({}));\n", expr).as_str());
+            return Ok(());
+        }
+        if f == "escape" || f == "e" {
+            push_indent(out, depth);
+            out.push_str(format!("::tmpl::write_display(__tmpl_out, &({}));\n", expr).as_str());
+            return Ok(());
+        }
+        if f == "json" {
+            push_indent(out, depth);
+            out.push_str(
+                format!(
+                    "::tmpl::write_json_escaped(__tmpl_out, ::tmpl::to_display(&({})).as_str());\n",
+                    expr
+                )
+                    .as_str(),
+            );
+            return Ok(());
+        }
+    }
+
+    push_indent(out, depth);
+    out.push_str("{\n");
+    push_indent(out, depth + 1);
+    out.push_str(format!("let mut __tmpl_v = ::tmpl::to_display(&({}));\n", expr).as_str());
+    let mut mode: u8 = if default_html { 1 } else { 0 }; // 0=raw, 1=html, 2=json
+    for flt in filters.iter() {
+        match flt.as_str() {
+            "safe" => mode = 0,
+            "escape" | "e" => mode = 1,
+            "json" => mode = 2,
+            "upper" => {
+                push_indent(out, depth + 1);
+                out.push_str("__tmpl_v = __tmpl_v.to_uppercase();\n");
+            }
+            "lower" => {
+                push_indent(out, depth + 1);
+                out.push_str("__tmpl_v = __tmpl_v.to_lowercase();\n");
+            }
+            "trim" => {
+                push_indent(out, depth + 1);
+                out.push_str("__tmpl_v = __tmpl_v.trim().to_string();\n");
+            }
+            other => {
+                return Err(format!("unknown template filter `{}`", other));
+            }
+        }
+    }
+    push_indent(out, depth + 1);
+    if mode == 1 {
+        out.push_str("::tmpl::write_escaped(__tmpl_out, __tmpl_v.as_str());\n");
+    } else if mode == 2 {
+        out.push_str("::tmpl::write_json_escaped(__tmpl_out, __tmpl_v.as_str());\n");
+    } else {
+        out.push_str("__tmpl_out.push_str(__tmpl_v.as_str());\n");
+    }
+    push_indent(out, depth);
+    out.push_str("}\n");
+    Ok(())
+}
