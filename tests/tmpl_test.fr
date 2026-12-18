@@ -124,3 +124,41 @@ fn escape_none_mode() {
     let t = PlainText { text: "<a>&b" };
     assert_eq!(t.render(), "plain: <a>&b");
 }
+
+type Count = usize;
+
+struct Row {
+    name: String,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"{% let count = count + 1 %}cnt={{ count }};{% if let Some(m) = msg %}msg={{ m }};{% endif %}{% for r in rows.iter() %}[{{ r.name }}]{% endfor %};top={{ name }}"#
+)]
+struct ScopeRewriteTest {
+    count: Count,
+    msg: Option<String>,
+    rows: Vec<Row>,
+    name: String,
+}
+
+#[test]
+fn askama_style_self_field_rewriting() {
+    let t = ScopeRewriteTest {
+        count: 41,
+        msg: Some("hi <world>".to_string()),
+        rows: vec![
+            Row {
+                name: "first".to_string(),
+            },
+            Row {
+                name: "second".to_string(),
+            },
+        ],
+        name: "root".to_string(),
+    };
+    assert_eq!(
+        t.render(),
+        "cnt=42;msg=hi &lt;world&gt;;[first][second];top=root"
+    );
+}
