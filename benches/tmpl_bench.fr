@@ -1,0 +1,116 @@
+use std::bench::{Bencher, black_box};
+
+use tmpl::Template;
+
+struct Row {
+    id: usize,
+    name: String,
+    active: bool,
+    score: u32,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"<article class="card"><h2>{{ title }}</h2><p>By {{ author }} ({{ views }} views)</p>{% if featured %}<span class="badge">Featured</span>{% endif %}</article>"#
+)]
+struct SmallCard<'a> {
+    title: &'a str,
+    author: &'a str,
+    views: u64,
+    featured: bool,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"<table><thead><tr><th>ID</th><th>Name</th><th>Status</th><th>Score</th></tr></thead><tbody>{% for r in rows.iter() %}<tr><td>{{ r.id }}</td><td>{{ r.name }}</td><td>{% if r.active %}active{% else %}paused{% endif %}</td><td>{{ r.score }}</td></tr>{% endfor %}</tbody></table>"#
+)]
+struct TablePage {
+    rows: Vec<Row>,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"<a href="/search?q={{ query | trim | urlencode }}&tag={{ tag | lower }}">{{ label | upper }}</a><script>const msg="{{ message | json }}";</script><span>{{ size | filesizeformat }}</span>"#
+)]
+struct FiltersPage<'a> {
+    query: &'a str,
+    tag: &'a str,
+    label: &'a str,
+    message: &'a str,
+    size: u64,
+}
+
+fn make_table(count: usize) -> TablePage {
+    let mut rows = Vec::with_capacity(count);
+    for i in 0..count {
+        let name = if i % 4 == 0 {
+            format!("Service <{}> & Worker", i)
+        } else {
+            format!("Worker Node {}", i)
+        };
+        rows.push(Row {
+            id: i + 1,
+            name,
+            active: i % 3 != 0,
+            score: ((i * 37) % 1000) as u32,
+        });
+    }
+    TablePage { rows }
+}
+
+#[bench]
+fn bench_render_small_card(b: &mut Bencher) {
+    let card = SmallCard {
+        title: "Fero 0.8 & Native Benchmarks <Fast>",
+        author: "Alice & Bob",
+        views: 128_450,
+        featured: true,
+    };
+    let sample = card.render();
+    b.set_bytes(sample.len() as u64);
+    b.iter(|| {
+        let out = black_box(&card).render();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn bench_render_table_100_rows(b: &mut Bencher) {
+    let page = make_table(100);
+    let sample = page.render();
+    b.set_bytes(sample.len() as u64);
+    b.iter(|| {
+        let out = black_box(&page).render();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn bench_render_into_reused_buf(b: &mut Bencher) {
+    let page = make_table(100);
+    let sample = page.render();
+    let mut buf = String::with_capacity(sample.len() + 64);
+    b.set_bytes(sample.len() as u64);
+    b.iter(|| {
+        buf.clear();
+        black_box(&page).render_into(&mut buf);
+        black_box(buf.len())
+    });
+}
+
+#[bench]
+fn bench_render_filters_escape(b: &mut Bencher) {
+    let page = FiltersPage {
+        query: "  fero compiler & bench/v0.8  ",
+        tag: "PERFORMANCE",
+        label: "run benchmarks",
+        message: "hello \"fero\"\n<fast & safe>",
+        size: 15_728_640,
+    };
+    let sample = page.render();
+    b.set_bytes(sample.len() as u64);
+    b.iter(|| {
+        let out = black_box(&page).render();
+        black_box(out.len())
+    });
+}
