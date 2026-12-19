@@ -66,7 +66,7 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
     };
 
     let nodes = parse(src.as_str()).map_err(|msg| Error::at(t, msg.as_str()))?;
-    let static_hint = estimate_size(&nodes);
+    let static_hint = estimate_size(nodes.as_slice());
 
     let mut fields: HashSet<String> = HashSet::new();
     for f in t.fields().iter() {
@@ -75,14 +75,24 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
 
     let mut body = String::new();
     if static_hint > 0 {
-        body.push_str(format!("        __tmpl_out.reserve({});\n", static_hint).as_str());
+        let _ = std::fmt::write(
+            &mut body,
+            format_args!("        __tmpl_out.reserve({});\n", static_hint),
+        );
     }
     body.push_str("        let _ = self;\n");
 
     let mut scopes: Vec<HashSet<String>> = Vec::new();
     scopes.push(HashSet::new());
-    emit_nodes(&nodes, html_escape, 2, &fields, &mut scopes, &mut body)
-        .map_err(|msg| Error::at(t, msg.as_str()))?;
+    emit_nodes(
+        nodes.as_slice(),
+        html_escape,
+        2,
+        &fields,
+        &mut scopes,
+        &mut body,
+    )
+    .map_err(|msg| Error::at(t, msg.as_str()))?;
 
     let method = format!(
         "fn render_into(&self, __tmpl_out: &mut ::std::string::String) {{\n{}    }}",
@@ -91,7 +101,7 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
     Ok(t.impl_for("::tmpl::Template", Code::from_text(method.as_str())))
 }
 
-fn estimate_size(nodes: &Vec<Node>) -> usize {
+fn estimate_size(nodes: &[Node]) -> usize {
     let mut n = 0usize;
     for node in nodes.iter() {
         match node {
@@ -102,15 +112,15 @@ fn estimate_size(nodes: &Vec<Node>) -> usize {
                 else_body,
             } => {
                 if let Some((_, b)) = branches.first() {
-                    n += estimate_size(b);
+                    n += estimate_size(b.as_slice());
                 } else {
-                    n += estimate_size(else_body);
+                    n += estimate_size(else_body.as_slice());
                 }
             }
-            Node::For { body, .. } => n += estimate_size(body) * 2,
+            Node::For { body, .. } => n += estimate_size(body.as_slice()) * 2,
             Node::Match { arms, .. } => {
                 if let Some((_, b)) = arms.first() {
-                    n += estimate_size(b);
+                    n += estimate_size(b.as_slice());
                 }
             }
             Node::Let { .. } => {}
@@ -196,7 +206,7 @@ fn is_keyword(s: &str) -> bool {
     )
 }
 
-fn is_local(scopes: &Vec<HashSet<String>>, name: &str) -> bool {
+fn is_local(scopes: &[HashSet<String>], name: &str) -> bool {
     for sc in scopes.iter() {
         if sc.contains(name) {
             return true;
@@ -283,7 +293,7 @@ fn next_non_ws(b: &[u8], mut i: usize) -> usize {
 /// Rewrites bare struct field identifiers in a template expression to
 /// `self.<field>` unless shadowed by a local binding (`for`/`let`/`match`) or
 /// appearing in a field/path/struct-literal-key position.
-fn rewrite_expr(expr: &str, fields: &HashSet<String>, scopes: &Vec<HashSet<String>>) -> String {
+fn rewrite_expr(expr: &str, fields: &HashSet<String>, scopes: &[HashSet<String>]) -> String {
     let b = expr.as_bytes();
     let mut out = String::with_capacity(expr.len() + 16);
     let mut i = 0usize;
@@ -520,7 +530,7 @@ fn split_match_guard(arm: &str) -> (&str, Option<&str>) {
 }
 
 fn emit_nodes(
-    nodes: &Vec<Node>,
+    nodes: &[Node],
     default_html: bool,
     depth: usize,
     fields: &HashSet<String>,
@@ -536,8 +546,8 @@ fn emit_nodes(
                 out.push_str(");\n");
             }
             Node::Expr { expr, filters } => {
-                let rw = rewrite_expr(expr.as_str(), fields, scopes);
-                emit_expr(rw.as_str(), filters, default_html, depth, out)?;
+                let rw = rewrite_expr(expr.as_str(), fields, scopes.as_slice());
+                emit_expr(rw.as_str(), filters.as_slice(), default_html, depth, out)?;
             }
             Node::If {
                 branches,
@@ -551,51 +561,72 @@ fn emit_nodes(
                         if let Some(eq) = find_top_eq(rest) {
                             let pat = rest[..eq].trim();
                             let rhs = rest[eq + 1..].trim();
-                            let rw_rhs = rewrite_expr(rhs, fields, scopes);
+                            let rw_rhs = rewrite_expr(rhs, fields, scopes.as_slice());
                             collect_pat_bindings(pat, &mut branch_scope);
                             format!("let {} = &({})", pat, rw_rhs)
                         } else {
-                            rewrite_expr(trimmed, fields, scopes)
+                            rewrite_expr(trimmed, fields, scopes.as_slice())
                         }
                     } else {
-                        rewrite_expr(trimmed, fields, scopes)
+                        rewrite_expr(trimmed, fields, scopes.as_slice())
                     };
                     push_indent(out, depth);
                     if i == 0 {
-                        out.push_str(format!("if {} {{\n", rw_cond).as_str());
+                        let _ = std::fmt::write(out, format_args!("if {} {{\n", rw_cond));
                     } else {
-                        out.push_str(format!("}} else if {} {{\n", rw_cond).as_str());
+                        let _ = std::fmt::write(out, format_args!("}} else if {} {{\n", rw_cond));
                     }
                     scopes.push(branch_scope);
-                    emit_nodes(body, default_html, depth + 1, fields, scopes, out)?;
+                    emit_nodes(
+                        body.as_slice(),
+                        default_html,
+                        depth + 1,
+                        fields,
+                        scopes,
+                        out,
+                    )?;
                     scopes.pop();
                 }
-                if else_body.len() > 0 {
+                if !else_body.is_empty() {
                     push_indent(out, depth);
                     out.push_str("} else {\n");
                     scopes.push(HashSet::new());
-                    emit_nodes(else_body, default_html, depth + 1, fields, scopes, out)?;
+                    emit_nodes(
+                        else_body.as_slice(),
+                        default_html,
+                        depth + 1,
+                        fields,
+                        scopes,
+                        out,
+                    )?;
                     scopes.pop();
                 }
                 push_indent(out, depth);
                 out.push_str("}\n");
             }
             Node::For { pat, iter, body } => {
-                let rw_iter = rewrite_expr(iter.as_str(), fields, scopes);
+                let rw_iter = rewrite_expr(iter.as_str(), fields, scopes.as_slice());
                 push_indent(out, depth);
-                out.push_str(format!("for {} in {} {{\n", pat, rw_iter).as_str());
+                let _ = std::fmt::write(out, format_args!("for {} in {} {{\n", pat, rw_iter));
                 let mut loop_scope: HashSet<String> = HashSet::new();
                 collect_pat_bindings(pat.as_str(), &mut loop_scope);
                 scopes.push(loop_scope);
-                emit_nodes(body, default_html, depth + 1, fields, scopes, out)?;
+                emit_nodes(
+                    body.as_slice(),
+                    default_html,
+                    depth + 1,
+                    fields,
+                    scopes,
+                    out,
+                )?;
                 scopes.pop();
                 push_indent(out, depth);
                 out.push_str("}\n");
             }
             Node::Match { expr, arms } => {
-                let rw_expr = rewrite_expr(expr.as_str(), fields, scopes);
+                let rw_expr = rewrite_expr(expr.as_str(), fields, scopes.as_slice());
                 push_indent(out, depth);
-                out.push_str(format!("match &({}) {{\n", rw_expr).as_str());
+                let _ = std::fmt::write(out, format_args!("match &({}) {{\n", rw_expr));
                 for (arm_pat, body) in arms.iter() {
                     let (pat_only, guard) = split_match_guard(arm_pat.as_str());
                     let mut arm_scope: HashSet<String> = HashSet::new();
@@ -603,12 +634,20 @@ fn emit_nodes(
                     scopes.push(arm_scope);
                     push_indent(out, depth + 1);
                     if let Some(g) = guard {
-                        let rw_g = rewrite_expr(g, fields, scopes);
-                        out.push_str(format!("{} if {} => {{\n", pat_only, rw_g).as_str());
+                        let rw_g = rewrite_expr(g, fields, scopes.as_slice());
+                        let _ =
+                            std::fmt::write(out, format_args!("{} if {} => {{\n", pat_only, rw_g));
                     } else {
-                        out.push_str(format!("{} => {{\n", pat_only).as_str());
+                        let _ = std::fmt::write(out, format_args!("{} => {{\n", pat_only));
                     }
-                    emit_nodes(body, default_html, depth + 2, fields, scopes, out)?;
+                    emit_nodes(
+                        body.as_slice(),
+                        default_html,
+                        depth + 2,
+                        fields,
+                        scopes,
+                        out,
+                    )?;
                     scopes.pop();
                     push_indent(out, depth + 1);
                     out.push_str("}\n");
@@ -627,14 +666,14 @@ fn emit_nodes(
                 if let Some(eq) = find_top_eq(rest) {
                     let pat = rest[..eq].trim();
                     let rhs = rest[eq + 1..].trim();
-                    let rw_rhs = rewrite_expr(rhs, fields, scopes);
-                    out.push_str(format!("let {} = {};\n", pat, rw_rhs).as_str());
+                    let rw_rhs = rewrite_expr(rhs, fields, scopes.as_slice());
+                    let _ = std::fmt::write(out, format_args!("let {} = {};\n", pat, rw_rhs));
                     if let Some(cur) = scopes.last_mut() {
                         collect_pat_bindings(pat, cur);
                     }
                 } else {
-                    let rw = rewrite_expr(trimmed, fields, scopes);
-                    out.push_str(format!("{};\n", rw).as_str());
+                    let rw = rewrite_expr(trimmed, fields, scopes.as_slice());
+                    let _ = std::fmt::write(out, format_args!("{};\n", rw));
                 }
             }
         }
@@ -644,17 +683,23 @@ fn emit_nodes(
 
 fn emit_expr(
     expr: &str,
-    filters: &Vec<String>,
+    filters: &[String],
     default_html: bool,
     depth: usize,
     out: &mut String,
 ) -> Result<(), String> {
-    if filters.len() == 0 {
+    if filters.is_empty() {
         push_indent(out, depth);
         if default_html {
-            out.push_str(format!("::tmpl::write_display(__tmpl_out, &({}));\n", expr).as_str());
+            let _ = std::fmt::write(
+                out,
+                format_args!("::tmpl::write_display(__tmpl_out, &({}));\n", expr),
+            );
         } else {
-            out.push_str(format!("::tmpl::write_display_raw(__tmpl_out, &({}));\n", expr).as_str());
+            let _ = std::fmt::write(
+                out,
+                format_args!("::tmpl::write_display_raw(__tmpl_out, &({}));\n", expr),
+            );
         }
         return Ok(());
     }
@@ -663,22 +708,28 @@ fn emit_expr(
         let f = filters[0].as_str();
         if f == "safe" {
             push_indent(out, depth);
-            out.push_str(format!("::tmpl::write_display_raw(__tmpl_out, &({}));\n", expr).as_str());
+            let _ = std::fmt::write(
+                out,
+                format_args!("::tmpl::write_display_raw(__tmpl_out, &({}));\n", expr),
+            );
             return Ok(());
         }
         if f == "escape" || f == "e" {
             push_indent(out, depth);
-            out.push_str(format!("::tmpl::write_display(__tmpl_out, &({}));\n", expr).as_str());
+            let _ = std::fmt::write(
+                out,
+                format_args!("::tmpl::write_display(__tmpl_out, &({}));\n", expr),
+            );
             return Ok(());
         }
         if f == "json" {
             push_indent(out, depth);
-            out.push_str(
-                format!(
+            let _ = std::fmt::write(
+                out,
+                format_args!(
                     "::tmpl::write_json_escaped(__tmpl_out, ::tmpl::to_display(&({})).as_str());\n",
                     expr
-                )
-                    .as_str(),
+                ),
             );
             return Ok(());
         }
@@ -687,7 +738,10 @@ fn emit_expr(
     push_indent(out, depth);
     out.push_str("{\n");
     push_indent(out, depth + 1);
-    out.push_str(format!("let mut __tmpl_v = ::tmpl::to_display(&({}));\n", expr).as_str());
+    let _ = std::fmt::write(
+        out,
+        format_args!("let mut __tmpl_v = ::tmpl::to_display(&({}));\n", expr),
+    );
     let mut mode: u8 = if default_html { 1 } else { 0 }; // 0=raw, 1=html, 2=json
     for flt in filters.iter() {
         match flt.as_str() {

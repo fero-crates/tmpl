@@ -122,7 +122,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             if trim_prev {
                 trim_end_ws(&mut lit);
             }
-            if lit.len() > 0 {
+            if !lit.is_empty() {
                 out.push(Tok::Lit(lit));
             } else if trim_prev {
                 if let Some(Tok::Lit(prev)) = out.last_mut() {
@@ -156,7 +156,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 continue;
             }
             if kind == b'{' {
-                if content.len() == 0 {
+                if content.is_empty() {
                     return Err("empty template expression `{{}}`".to_string());
                 }
                 out.push(Tok::Expr(content.to_string()));
@@ -197,7 +197,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                         } else {
                             raw_slice.to_string()
                         };
-                        if raw_text.len() > 0 {
+                        if !raw_text.is_empty() {
                             out.push(Tok::Lit(raw_text));
                         }
                         trim_next = tn;
@@ -221,7 +221,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         } else {
             slice.to_string()
         };
-        if lit.len() > 0 {
+        if !lit.is_empty() {
             out.push(Tok::Lit(lit));
         }
     }
@@ -278,7 +278,7 @@ pub fn split_filters(raw: &str) -> (String, Vec<String>) {
         i += 1;
     }
     parts.push(raw[start..].trim().to_string());
-    let expr = if parts.len() > 0 {
+    let expr = if !parts.is_empty() {
         parts[0].clone()
     } else {
         String::new()
@@ -286,7 +286,7 @@ pub fn split_filters(raw: &str) -> (String, Vec<String>) {
     let mut filters: Vec<String> = Vec::new();
     let mut k = 1;
     while k < parts.len() {
-        if parts[k].len() > 0 {
+        if !parts[k].is_empty() {
             filters.push(parts[k].clone());
         }
         k += 1;
@@ -307,7 +307,7 @@ impl Parser {
             match tok {
                 Tok::Lit(s) => {
                     self.pos += 1;
-                    if s.len() > 0 {
+                    if !s.is_empty() {
                         if let Some(Node::Lit(prev)) = nodes.last_mut() {
                             prev.push_str(s.as_str());
                         } else {
@@ -318,7 +318,7 @@ impl Parser {
                 Tok::Expr(raw) => {
                     self.pos += 1;
                     let (expr, filters) = split_filters(raw.as_str());
-                    if expr.len() == 0 {
+                    if expr.is_empty() {
                         return Err("empty expression before filter `|`".to_string());
                     }
                     nodes.push(Node::Expr { expr, filters });
@@ -342,7 +342,7 @@ impl Parser {
                     self.pos += 1;
                     if kw == "if" {
                         let cond = st[2..].trim().to_string();
-                        if cond.len() == 0 {
+                        if cond.is_empty() {
                             return Err("expected condition after `if`".to_string());
                         }
                         nodes.push(self.parse_if(cond)?);
@@ -350,13 +350,13 @@ impl Parser {
                         nodes.push(self.parse_for(st.as_str())?);
                     } else if kw == "match" {
                         let expr = st[5..].trim().to_string();
-                        if expr.len() == 0 {
+                        if expr.is_empty() {
                             return Err("expected expression after `match`".to_string());
                         }
                         nodes.push(self.parse_match(expr)?);
                     } else if kw == "let" {
                         let rest = st[3..].trim();
-                        if rest.len() == 0 {
+                        if rest.is_empty() {
                             return Err("expected binding after `let`".to_string());
                         }
                         nodes.push(Node::Let {
@@ -420,7 +420,7 @@ impl Parser {
         };
         let pat = rest[..idx].trim().to_string();
         let iter = rest[idx + 4..].trim().to_string();
-        if pat.len() == 0 || iter.len() == 0 {
+        if pat.is_empty() || iter.is_empty() {
             return Err(format!("invalid `for` statement `{{% {} %}}`", st));
         }
         let (body, stop) = self.parse_until(&["endfor"])?;
@@ -436,7 +436,7 @@ impl Parser {
         let (leading, first_stop) = self.parse_until(&["when", "endmatch"])?;
         for n in leading.iter() {
             if let Node::Lit(s) = n {
-                if s.trim().len() > 0 {
+                if !s.trim().is_empty() {
                     return Err(
                         "unexpected text inside `{% match %}` before first `{% when %}`"
                             .to_string(),
@@ -460,7 +460,7 @@ impl Parser {
                         Some(p) => p.trim().to_string(),
                         None => return Err(format!("expected `when <pat>`, got `{{% {} %}}`", st)),
                     };
-                    if pat.len() == 0 {
+                    if pat.is_empty() {
                         return Err("empty pattern in `{% when %}`".to_string());
                     }
                     let (body, next_stop) = self.parse_until(&["when", "endmatch"])?;

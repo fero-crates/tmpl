@@ -53,7 +53,7 @@ pub fn write_escaped(out: &mut String, s: &str) {
             b'\'' => "&#39;",
             _ => "",
         };
-        if rep.len() > 0 {
+        if !rep.is_empty() {
             if i > start {
                 out.push_str(&s[start..i]);
             }
