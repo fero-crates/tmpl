@@ -20,8 +20,9 @@
 //! - `{# comment #}` — compile-time comment.
 //! - `{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}` — trim adjacent whitespace.
 
+#[doc(hidden)]
 pub mod derive;
-pub mod parse;
+mod parse;
 
 pub use self::derive::Template;
 
@@ -38,68 +39,71 @@ pub trait Template {
     }
 }
 
-/// Appends `s` to `out` with HTML special characters (`&`, `<`, `>`, `"`, `'`)
-/// escaped as character entities.
-pub fn write_escaped(out: &mut String, s: &str) {
-    let b = s.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < b.len() {
-        let rep = match b[i] {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#39;",
-            _ => "",
-        };
-        if !rep.is_empty() {
-            if i > start {
-                out.push_str(&s[start..i]);
+#[doc(hidden)]
+pub mod __private {
+    /// Appends `s` to `out` with HTML special characters (`&`, `<`, `>`, `"`,
+    /// `'`) escaped as character entities.
+    pub fn write_escaped(out: &mut String, s: &str) {
+        let b = s.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < b.len() {
+            let rep = match b[i] {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'"' => "&quot;",
+                b'\'' => "&#39;",
+                _ => "",
+            };
+            if !rep.is_empty() {
+                if i > start {
+                    out.push_str(&s[start..i]);
+                }
+                out.push_str(rep);
+                start = i + 1;
             }
-            out.push_str(rep);
-            start = i + 1;
+            i += 1;
         }
-        i += 1;
-    }
-    if start < b.len() {
-        out.push_str(&s[start..]);
-    }
-}
-
-/// Appends `s` to `out` escaped for embedding inside a JSON string literal
-/// (without surrounding quotes).
-pub fn write_json_escaped(out: &mut String, s: &str) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            _ => out.push(c),
+        if start < b.len() {
+            out.push_str(&s[start..]);
         }
     }
-}
 
-/// Formats `v` with [`std::fmt::Display`] and appends it to `out` with HTML
-/// escaping.
-pub fn write_display<T: std::fmt::Display + ?Sized>(out: &mut String, v: &T) {
-    let s = format!("{}", v);
-    write_escaped(out, s.as_str());
-}
+    /// Appends `s` to `out` escaped for embedding inside a JSON string literal
+    /// (without surrounding quotes).
+    pub fn write_json_escaped(out: &mut String, s: &str) {
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '<' => out.push_str("\\u003c"),
+                '>' => out.push_str("\\u003e"),
+                '&' => out.push_str("\\u0026"),
+                _ => out.push(c),
+            }
+        }
+    }
 
-/// Formats `v` with [`std::fmt::Display`] and appends it directly to `out`
-/// without escaping.
-pub fn write_display_raw<T: std::fmt::Display + ?Sized>(out: &mut String, v: &T) {
-    let s = format!("{}", v);
-    out.push_str(s.as_str());
-}
+    /// Formats `v` with [`std::fmt::Display`] and appends it to `out` with HTML
+    /// escaping.
+    pub fn write_display<T: std::fmt::Display + ?Sized>(out: &mut String, v: &T) {
+        let s = format!("{}", v);
+        write_escaped(out, s.as_str());
+    }
 
-/// Formats `v` with [`std::fmt::Display`] into a [`String`].
-pub fn to_display<T: std::fmt::Display + ?Sized>(v: &T) -> String {
-    format!("{}", v)
+    /// Formats `v` with [`std::fmt::Display`] and appends it directly to `out`
+    /// without escaping.
+    pub fn write_display_raw<T: std::fmt::Display + ?Sized>(out: &mut String, v: &T) {
+        let s = format!("{}", v);
+        out.push_str(s.as_str());
+    }
+
+    /// Formats `v` with [`std::fmt::Display`] into a [`String`].
+    pub fn to_display<T: std::fmt::Display + ?Sized>(v: &T) -> String {
+        format!("{}", v)
+    }
 }

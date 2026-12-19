@@ -1,6 +1,6 @@
 [package]
 name = "tmpl"
-version = "0.1.1"
+version = "0.1.2"
 description = "Type-safe compile-time template engine for Fero with HTML auto-escaping"
 license = "MIT"
 repository = "https://github.com/fero-crates/tmpl"

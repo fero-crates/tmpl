@@ -2,7 +2,7 @@
 
 /// A parsed template AST node.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Node {
+pub(crate) enum Node {
     /// Static text emitted verbatim.
     Lit(String),
     /// Interpolated expression `{{ expr | filter1 | filter2 }}`.
@@ -230,7 +230,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
 
 /// Splits `expr | filter1 | filter2` at top-level single `|` characters
 /// (ignoring `||`, string literals, and parenthesized/bracketed/braced groups).
-pub fn split_filters(raw: &str) -> (String, Vec<String>) {
+fn split_filters(raw: &str) -> (String, Vec<String>) {
     let b = raw.as_bytes();
     let mut parts: Vec<String> = Vec::new();
     let mut start = 0;
@@ -499,7 +499,7 @@ fn find_in_keyword(s: &str) -> Option<usize> {
 }
 
 /// Parses a template source string into a list of AST [`Node`]s.
-pub fn parse(src: &str) -> Result<Vec<Node>, String> {
+pub(crate) fn parse(src: &str) -> Result<Vec<Node>, String> {
     let toks = tokenize(src)?;
     let mut p = Parser { toks, pos: 0 };
     let (nodes, stop) = p.parse_until(&[])?;
