@@ -4,13 +4,29 @@
 //! `#[template(path = "...")]` attribute to compile the template directly into
 //! Fero code.
 //!
+//! # Template Attributes
+//!
+//! - `source = "..."` or `path = "..."` — inline source string or file path
+//!   relative to the crate root (file changes automatically invalidate the
+//!   build cache).
+//! - `escape = "html"` or `"none"` — override automatic escaping (by default
+//!   enabled for `.html`, `.htm`, `.xml`, `.svg`, and inline `source`).
+//! - `whitespace = "preserve"`, `"minimize"`, or `"suppress"` — global literal
+//!   whitespace control (`{% raw %}` blocks are never altered).
+//!
 //! # Template Syntax
 //!
 //! - `{{ expr }}` — formats `expr` with `Display` and HTML-escapes the output
-//!   (unless `escape = "none"` or filtered with `| safe`).
-//! - `{{ expr | safe }}` — writes `expr` verbatim without HTML escaping.
-//! - `{{ expr | upper }}`, `| lower`, `| trim`, `| escape` (`| e`), `| json` —
-//!   built-in filters (chainable left-to-right).
+//!   with zero intermediate `String` allocation (numeric and boolean values
+//!   bypass escape scanning automatically).
+//! - `{{ expr | safe }}` - writes `expr` verbatim without HTML escaping.
+//! - Built-in chainable filters: `upper`, `lower`, `trim`, `escape` (`e`),
+//!   `safe`, `json`, `urlencode`, and `filesizeformat`.
+//! - `{% extends "base.html" %}` / `{% block name %}...{% endblock %}` / `{{
+//!   super() }}` — multi-level template inheritance.
+//! - `{% include "part.html" %}` — compile-time partial file inclusion.
+//! - `{% macro name(a, b) %}...{% endmacro %}` / `{% call name(x, y) %}` —
+//!   reusable parameterized template macros.
 //! - `{% if cond %}...{% else if cond2 %}...{% else %}...{% endif %}` —
 //!   conditionals (supports `if let` and `elif`).
 //! - `{% for pat in iter %}...{% endfor %}` — loops.
@@ -37,10 +53,138 @@ pub trait Template {
         self.render_into(&mut out);
         out
     }
+
+    /// Returns the MIME type inferred from the template's file extension or
+    /// escape mode (for example, `"text/html; charset=utf-8"`).
+    fn mime_type(&self) -> &'static str {
+        "text/plain; charset=utf-8"
+    }
+
+    /// Returns the template file's extension without a leading dot, if loaded
+    /// from a file path (for example, `Some("html")`).
+    fn extension(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 #[doc(hidden)]
 pub mod __private {
+    use std::fmt;
+
+    struct HtmlEscapeWriter<'a> {
+        out: &'a mut String,
+    }
+
+    impl<'a> fmt::Write for HtmlEscapeWriter<'a> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            write_escaped(self.out, s);
+            Ok(())
+        }
+    }
+
+    struct JsonEscapeWriter<'a> {
+        out: &'a mut String,
+    }
+
+    impl<'a> fmt::Write for JsonEscapeWriter<'a> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            write_json_escaped(self.out, s);
+            Ok(())
+        }
+    }
+
+    struct UrlEncodeWriter<'a> {
+        out: &'a mut String,
+    }
+
+    impl<'a> fmt::Write for UrlEncodeWriter<'a> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            write_url_encoded(self.out, s);
+            Ok(())
+        }
+    }
+
+    /// Autoref dispatch wrapper so numeric and boolean primitives bypass HTML
+    /// escape scanning while arbitrary `Display` types stream through
+    /// `HtmlEscapeWriter` without allocating a temporary `String`.
+    pub struct HtmlWrap<T>(pub T);
+
+    impl HtmlWrap<&i8> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&i16> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&i32> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&i64> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&isize> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&u8> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&u16> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&u32> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&u64> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&usize> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&f32> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&f64> {
+        pub fn write_html(&self, out: &mut String) {
+            let _ = fmt::write(out, format_args!("{}", *self.0));
+        }
+    }
+    impl HtmlWrap<&bool> {
+        pub fn write_html(&self, out: &mut String) {
+            out.push_str(if *self.0 { "true" } else { "false" });
+        }
+    }
+
+    pub trait WriteHtmlFallback {
+        fn write_html(&self, out: &mut String);
+    }
+
+    impl<T: fmt::Display + ?Sized> WriteHtmlFallback for &HtmlWrap<&T> {
+        fn write_html(&self, out: &mut String) {
+            write_display(out, self.0);
+        }
+    }
+
     /// Appends `s` to `out` with HTML special characters (`&`, `<`, `>`, `"`,
     /// `'`) escaped as character entities.
     pub fn write_escaped(out: &mut String, s: &str) {
@@ -88,22 +232,89 @@ pub mod __private {
         }
     }
 
+    /// Appends `s` to `out` using RFC 3986 percent-encoding (unreserved bytes
+    /// `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~` are preserved verbatim).
+    pub fn write_url_encoded(out: &mut String, s: &str) {
+        const HEX: &[u8] = b"0123456789ABCDEF";
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let unreserved = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.'
+                || b == b'~';
+            if !unreserved {
+                if i > start {
+                    out.push_str(&s[start..i]);
+                }
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if start < bytes.len() {
+            out.push_str(&s[start..]);
+        }
+    }
+
+    /// Formats a byte count string (e.g. `"1536"`) into a human-readable SI
+    /// file size string (e.g. `"1.5 KB"`).
+    pub fn format_filesize(s: &str) -> String {
+        let trimmed = s.trim();
+        let n = match trimmed.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => return s.to_string(),
+        };
+        if n < 1000 {
+            return format!("{} B", n);
+        }
+        let units = ["KB", "MB", "GB", "TB"];
+        let mut val = n as f64 / 1000.0;
+        let mut idx = 0usize;
+        while val >= 1000.0 && idx + 1 < units.len() {
+            val /= 1000.0;
+            idx += 1;
+        }
+        let tenths = (val * 10.0 + 0.5) as u64;
+        format!("{}.{} {}", tenths / 10, tenths % 10, units[idx])
+    }
+
     /// Formats `v` with [`std::fmt::Display`] and appends it to `out` with HTML
-    /// escaping.
-    pub fn write_display<T: std::fmt::Display + ?Sized>(out: &mut String, v: &T) {
-        let s = format!("{}", v);
-        write_escaped(out, s.as_str());
+    /// escaping (zero temporary `String` allocation).
+    pub fn write_display<T: fmt::Display + ?Sized>(out: &mut String, v: &T) {
+        let mut w = HtmlEscapeWriter { out };
+        let _ = fmt::write(&mut w, format_args!("{}", v));
     }
 
     /// Formats `v` with [`std::fmt::Display`] and appends it directly to `out`
-    /// without escaping.
-    pub fn write_display_raw<T: std::fmt::Display + ?Sized>(out: &mut String, v: &T) {
-        let s = format!("{}", v);
-        out.push_str(s.as_str());
+    /// without escaping (zero temporary `String` allocation).
+    pub fn write_display_raw<T: fmt::Display + ?Sized>(out: &mut String, v: &T) {
+        let _ = fmt::write(out, format_args!("{}", v));
+    }
+
+    /// Formats `v` with [`std::fmt::Display`] and appends it to `out` with JSON
+    /// string escaping (zero temporary `String` allocation).
+    pub fn write_json_display<T: fmt::Display + ?Sized>(out: &mut String, v: &T) {
+        let mut w = JsonEscapeWriter { out };
+        let _ = fmt::write(&mut w, format_args!("{}", v));
+    }
+
+    /// Formats `v` with [`std::fmt::Display`] and appends it to `out` with URL
+    /// percent-encoding (zero temporary `String` allocation).
+    pub fn write_url_encoded_display<T: fmt::Display + ?Sized>(out: &mut String, v: &T) {
+        let mut w = UrlEncodeWriter { out };
+        let _ = fmt::write(&mut w, format_args!("{}", v));
     }
 
     /// Formats `v` with [`std::fmt::Display`] into a [`String`].
-    pub fn to_display<T: std::fmt::Display + ?Sized>(v: &T) -> String {
+    pub fn to_display<T: fmt::Display + ?Sized>(v: &T) -> String {
         format!("{}", v)
     }
 }

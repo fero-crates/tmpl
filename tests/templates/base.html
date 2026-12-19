@@ -1,0 +1,9 @@
+{% macro badge(label, kind) %}<span class="badge-{{ kind }}">{{ label }}</span>{% endmacro %}<!DOCTYPE html>
+<html>
+<head><title>{% block title %}Fero{% endblock %}</title></head>
+<body>
+{% include "partials/header.html" %}
+<main>{% block content %}Default{% endblock %}</main>
+<footer>{% block footer %}© Fero{% endblock %}</footer>
+</body>
+</html>

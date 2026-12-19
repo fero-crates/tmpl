@@ -3,8 +3,11 @@
 /// A parsed template AST node.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Node {
-    /// Static text emitted verbatim.
+    /// Static text emitted verbatim (eligible for global whitespace control).
     Lit(String),
+    /// Static text from `{% raw %}...{% endraw %}` (never modified by global
+    /// whitespace control).
+    RawLit(String),
     /// Interpolated expression `{{ expr | filter1 | filter2 }}`.
     Expr { expr: String, filters: Vec<String> },
     /// `{% if cond %} ... {% else if ... %} ... {% else %} ... {% endif %}`
@@ -25,11 +28,26 @@ pub(crate) enum Node {
     },
     /// `{% let pat = expr %}`
     Let { stmt: String },
+    /// `{% extends "base.html" %}`
+    Extends(String),
+    /// `{% block name %} ... {% endblock %}`
+    Block { name: String, body: Vec<Node> },
+    /// `{% include "part.html" %}`
+    Include(String),
+    /// `{% macro name(p1, p2) %} ... {% endmacro %}`
+    Macro {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Node>,
+    },
+    /// `{% call name(arg1, arg2) %}`
+    Call { name: String, args: Vec<String> },
 }
 
 #[derive(Clone)]
 enum Tok {
     Lit(String),
+    RawLit(String),
     Expr(String),
     Stmt(String),
 }
@@ -198,7 +216,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                             raw_slice.to_string()
                         };
                         if !raw_text.is_empty() {
-                            out.push(Tok::Lit(raw_text));
+                            out.push(Tok::RawLit(raw_text));
                         }
                         trim_next = tn;
                         i = next_i;
@@ -294,6 +312,110 @@ fn split_filters(raw: &str) -> (String, Vec<String>) {
     (expr, filters)
 }
 
+fn parse_quoted_path(rest: &str, tag: &str) -> Result<String, String> {
+    let t = rest.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        let inner = &t[1..t.len() - 1];
+        if inner.is_empty() {
+            return Err(format!("empty path in `{{% {} %}}`", tag));
+        }
+        return Ok(inner.to_string());
+    }
+    Err(format!(
+        "expected quoted path in `{{% {} \"...\" %}}`, got `{}`",
+        tag, t
+    ))
+}
+
+fn valid_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let c0 = b[0];
+    if !((c0 >= b'a' && c0 <= b'z') || (c0 >= b'A' && c0 <= b'Z') || c0 == b'_') {
+        return false;
+    }
+    for &c in &b[1..] {
+        if !((c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn split_top_commas(s: &str) -> Vec<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let b = t.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut depth: i32 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'(' || c == b'[' || c == b'{' {
+            depth += 1;
+        } else if (c == b')' || c == b']' || c == b'}') && depth > 0 {
+            depth -= 1;
+        } else if depth == 0 && c == b',' {
+            out.push(t[start..i].trim().to_string());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let last = t[start..].trim();
+    if !last.is_empty() {
+        out.push(last.to_string());
+    }
+    out
+}
+
+fn parse_sig(rest: &str, tag: &str) -> Result<(String, Vec<String>), String> {
+    let t = rest.trim();
+    let lp = match t.find('(') {
+        Some(i) => i,
+        None => {
+            return Err(format!(
+                "expected `{}(...)` in `{{% {} %}}`",
+                tag, rest
+            ));
+        }
+    };
+    if !t.ends_with(')') {
+        return Err(format!("expected closing `)` in `{{% {} {} %}}`", tag, t));
+    }
+    let name = t[..lp].trim();
+    if !valid_ident(name) {
+        return Err(format!("invalid {} name `{}`", tag, name));
+    }
+    let inner = &t[lp + 1..t.len() - 1];
+    Ok((name.to_string(), split_top_commas(inner)))
+}
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
@@ -313,6 +435,12 @@ impl Parser {
                         } else {
                             nodes.push(Node::Lit(s));
                         }
+                    }
+                }
+                Tok::RawLit(s) => {
+                    self.pos += 1;
+                    if !s.is_empty() {
+                        nodes.push(Node::RawLit(s));
                     }
                 }
                 Tok::Expr(raw) => {
@@ -362,6 +490,71 @@ impl Parser {
                         nodes.push(Node::Let {
                             stmt: st.trim_end_matches(';').to_string(),
                         });
+                    } else if kw == "extends" {
+                        let path = parse_quoted_path(&st[7..], "extends")?;
+                        nodes.push(Node::Extends(path));
+                    } else if kw == "include" {
+                        let path = parse_quoted_path(&st[7..], "include")?;
+                        nodes.push(Node::Include(path));
+                    } else if kw == "block" {
+                        let name = st[5..].trim();
+                        if !valid_ident(name) {
+                            return Err(format!("invalid block name `{}`", name));
+                        }
+                        let (body, stop) = self.parse_until(&["endblock"])?;
+                        match stop {
+                            Some(end_st) => {
+                                let tail = end_st[8..].trim();
+                                if !tail.is_empty() && tail != name {
+                                    return Err(format!(
+                                        "mismatched `{{% endblock {} %}}` for `{{% block {} %}}`",
+                                        tail, name
+                                    ));
+                                }
+                                nodes.push(Node::Block {
+                                    name: name.to_string(),
+                                    body,
+                                });
+                            }
+                            None => {
+                                return Err(format!(
+                                    "unclosed `{{% block {} %}}` (expected `{{% endblock %}}`)",
+                                    name
+                                ));
+                            }
+                        }
+                    } else if kw == "macro" {
+                        let (name, params) = parse_sig(&st[5..], "macro")?;
+                        for p in params.iter() {
+                            if !valid_ident(p.as_str()) {
+                                return Err(format!(
+                                    "invalid parameter `{}` in `{{% macro {} %}}`",
+                                    p, name
+                                ));
+                            }
+                        }
+                        let (body, stop) = self.parse_until(&["endmacro"])?;
+                        match stop {
+                            Some(end_st) => {
+                                let tail = end_st[8..].trim();
+                                if !tail.is_empty() && tail != name.as_str() {
+                                    return Err(format!(
+                                        "mismatched `{{% endmacro {} %}}` for `{{% macro {} %}}`",
+                                        tail, name
+                                    ));
+                                }
+                                nodes.push(Node::Macro { name, params, body });
+                            }
+                            None => {
+                                return Err(format!(
+                                    "unclosed `{{% macro {} %}}` (expected `{{% endmacro %}}`)",
+                                    name
+                                ));
+                            }
+                        }
+                    } else if kw == "call" {
+                        let (name, args) = parse_sig(&st[4..], "call")?;
+                        nodes.push(Node::Call { name, args });
                     } else {
                         return Err(format!("unexpected template tag `{{% {} %}}`", st));
                     }

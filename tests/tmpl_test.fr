@@ -162,3 +162,103 @@ fn askama_style_self_field_rewriting() {
         "cnt=42;msg=hi &lt;world&gt;;[first][second];top=root"
     );
 }
+
+#[derive(Template)]
+#[template(path = "templates/child.html")]
+struct InheritedPage<'a> {
+    site_name: &'a str,
+    page_title: &'a str,
+    tags: &'a [&'a str],
+}
+
+#[test]
+fn template_inheritance_include_super_and_macros() {
+    let page = InheritedPage {
+        site_name: "Fero <Hub>",
+        page_title: "Docs & Guide",
+        tags: &["fast", "a<b>c"],
+    };
+    let html = page.render();
+    assert!(html.contains("<title>Docs &amp; Guide - Fero</title>"));
+    assert!(html.contains("<header>Fero &lt;Hub&gt;</header>"));
+    assert!(html.contains("<h1>Docs &amp; Guide</h1>"));
+    assert!(html.contains("<span class=\"badge-info\">fast</span>"));
+    assert!(html.contains("<span class=\"badge-info\">a&lt;b&gt;c</span>"));
+    assert!(html.contains("<footer>© Fero</footer>"));
+    assert_eq!(page.mime_type(), "text/html; charset=utf-8");
+    assert_eq!(page.extension(), Some("html"));
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"
+    <div>
+        <span>  hello   {{ name }}  </span>
+        {% raw %}  keep   exact  {% endraw %}
+    </div>
+    "#,
+    whitespace = "minimize"
+)]
+struct MinimizeWsTest<'a> {
+    name: &'a str,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"
+    <ul>
+        {% for x in nums.iter() %}
+            <li>  {{ x }}  </li>
+        {% endfor %}
+    </ul>
+    "#,
+    whitespace = "suppress"
+)]
+struct SuppressWsTest<'a> {
+    nums: &'a [i32],
+}
+
+#[test]
+fn global_whitespace_minimize_and_suppress() {
+    let m = MinimizeWsTest { name: "Fero" };
+    assert_eq!(
+        m.render(),
+        "<div> <span> hello Fero </span>   keep   exact   </div>"
+    );
+    let s = SuppressWsTest { nums: &[1, 2, 3] };
+    assert_eq!(s.render(), "<ul><li>1</li><li>2</li><li>3</li></ul>");
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"n={{ count }},ok={{ flag }},q={{ query | urlencode }},q2={{ padded | trim | urlencode }},sz={{ bytes | filesizeformat }},sz2={{ mb | filesizeformat }}"#
+)]
+struct WebHelpersAndPrimitivesTest<'a> {
+    count: i32,
+    flag: bool,
+    query: &'a str,
+    padded: &'a str,
+    bytes: u64,
+    mb: u64,
+}
+
+#[test]
+fn primitive_fast_path_urlencode_filesize_and_mime() {
+    let t = WebHelpersAndPrimitivesTest {
+        count: -42,
+        flag: true,
+        query: "hello world/a+b?x=1&y=中",
+        padded: "  a b  ",
+        bytes: 512,
+        mb: 1_540_000,
+    };
+    assert_eq!(
+        t.render(),
+        "n=-42,ok=true,q=hello%20world%2Fa%2Bb%3Fx%3D1%26y%3D%E4%B8%AD,q2=a%20b,sz=512 B,sz2=1.5 MB"
+    );
+    assert_eq!(t.mime_type(), "text/html; charset=utf-8");
+    assert_eq!(t.extension(), None);
+    let plain = PlainText { text: "x" };
+    assert_eq!(plain.mime_type(), "text/plain; charset=utf-8");
+    assert_eq!(plain.extension(), None);
+}

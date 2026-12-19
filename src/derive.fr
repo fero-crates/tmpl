@@ -1,7 +1,7 @@
 //! Compile-time derive macro `#[derive(Template)]`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     macros::{Code, Error, FromAttrs, TypeInfo, read_file},
 };
 
@@ -12,6 +12,464 @@ struct TemplateAttrs {
     source: Option<String>,
     path: Option<String>,
     escape: Option<String>,
+    whitespace: Option<String>,
+}
+
+const WS_PRESERVE: u8 = 0;
+const WS_MINIMIZE: u8 = 1;
+const WS_SUPPRESS: u8 = 2;
+
+fn file_extension(path: &str) -> Option<&str> {
+    let base = match path.rfind(|c: char| c == '/' || c == '\\') {
+        Some(i) => &path[i + 1..],
+        None => path,
+    };
+    let dot = base.rfind('.')?;
+    if dot == 0 || dot + 1 >= base.len() {
+        return None;
+    }
+    Some(&base[dot + 1..])
+}
+
+fn infer_mime_type(ext: Option<&str>, html_escape: bool) -> &'static str {
+    if let Some(e) = ext {
+        let lower = e.to_ascii_lowercase();
+        match lower.as_str() {
+            "html" | "htm" => return "text/html; charset=utf-8",
+            "xml" => return "application/xml; charset=utf-8",
+            "svg" => return "image/svg+xml",
+            "json" => return "application/json",
+            "css" => return "text/css; charset=utf-8",
+            "js" | "mjs" => return "text/javascript; charset=utf-8",
+            "md" | "markdown" => return "text/markdown; charset=utf-8",
+            "csv" => return "text/csv; charset=utf-8",
+            "txt" => return "text/plain; charset=utf-8",
+            _ => {}
+        }
+    }
+    if html_escape {
+        "text/html; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+}
+
+fn resolve_rel_path(cur_path: Option<&str>, rel: &str) -> String {
+    let rel_norm = rel.replace("\\", "/");
+    let combined = if rel_norm.starts_with('/') {
+        rel_norm.trim_start_matches('/').to_string()
+    } else if let Some(cp) = cur_path {
+        let cp_norm = cp.replace("\\", "/");
+        match cp_norm.rfind('/') {
+            Some(i) => format!("{}/{}", &cp_norm[..i], rel_norm),
+            None => rel_norm,
+        }
+    } else {
+        rel_norm
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                parts.pop();
+            } else {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    parts.join("/")
+}
+
+struct MacroDef {
+    params: Vec<String>,
+    body: Vec<Node>,
+}
+
+fn expand_includes(
+    nodes: Vec<Node>,
+    cur_path: Option<&str>,
+    stack: &mut Vec<String>,
+    macros: &mut HashMap<String, MacroDef>,
+) -> Result<Vec<Node>, String> {
+    let mut out: Vec<Node> = Vec::new();
+    for node in nodes.into_iter() {
+        match node {
+            Node::Include(rel) => {
+                let resolved = resolve_rel_path(cur_path, rel.as_str());
+                if stack.iter().any(|p| p == &resolved) {
+                    return Err(format!("circular `{{% include \"{}\"%}}`", resolved));
+                }
+                let src = match read_file(resolved.as_str()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Err(format!("failed to include `{}`: {}", resolved, e.msg));
+                    }
+                };
+                let parsed = parse(src.as_str())?;
+                stack.push(resolved.clone());
+                let expanded = expand_template(parsed, Some(resolved.as_str()), stack, macros)?;
+                stack.pop();
+                for n in expanded.into_iter() {
+                    out.push(n);
+                }
+            }
+            Node::Macro { name, params, body } => {
+                let expanded_body = expand_includes(body, cur_path, stack, macros)?;
+                macros.insert(
+                    name,
+                    MacroDef {
+                        params,
+                        body: expanded_body,
+                    },
+                );
+            }
+            Node::Block { name, body } => {
+                let expanded_body = expand_includes(body, cur_path, stack, macros)?;
+                out.push(Node::Block {
+                    name,
+                    body: expanded_body,
+                });
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.into_iter() {
+                    nb.push((c, expand_includes(b, cur_path, stack, macros)?));
+                }
+                let ne = expand_includes(else_body, cur_path, stack, macros)?;
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: ne,
+                });
+            }
+            Node::For { pat, iter, body } => {
+                let nb = expand_includes(body, cur_path, stack, macros)?;
+                out.push(Node::For {
+                    pat,
+                    iter,
+                    body: nb,
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.into_iter() {
+                    na.push((p, expand_includes(b, cur_path, stack, macros)?));
+                }
+                out.push(Node::Match { expr, arms: na });
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn replace_super(nodes: Vec<Node>, parent_body: &[Node]) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::new();
+    for node in nodes.into_iter() {
+        match node {
+            Node::Expr { expr, filters } if expr.trim() == "super()" && filters.is_empty() => {
+                for p in parent_body.iter() {
+                    out.push(p.clone());
+                }
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.into_iter() {
+                    nb.push((c, replace_super(b, parent_body)));
+                }
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: replace_super(else_body, parent_body),
+                });
+            }
+            Node::For { pat, iter, body } => {
+                out.push(Node::For {
+                    pat,
+                    iter,
+                    body: replace_super(body, parent_body),
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.into_iter() {
+                    na.push((p, replace_super(b, parent_body)));
+                }
+                out.push(Node::Match { expr, arms: na });
+            }
+            Node::Block { name, body } => {
+                out.push(Node::Block {
+                    name,
+                    body: replace_super(body, parent_body),
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn apply_block_overrides(nodes: Vec<Node>, overrides: &HashMap<String, Vec<Node>>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::new();
+    for node in nodes.into_iter() {
+        match node {
+            Node::Block { name, body } => {
+                let resolved_parent = apply_block_overrides(body, overrides);
+                if let Some(child_body) = overrides.get(&name) {
+                    let merged = replace_super(child_body.clone(), resolved_parent.as_slice());
+                    let resolved = apply_block_overrides(merged, overrides);
+                    out.push(Node::Block {
+                        name,
+                        body: resolved,
+                    });
+                } else {
+                    out.push(Node::Block {
+                        name,
+                        body: resolved_parent,
+                    });
+                }
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.into_iter() {
+                    nb.push((c, apply_block_overrides(b, overrides)));
+                }
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: apply_block_overrides(else_body, overrides),
+                });
+            }
+            Node::For { pat, iter, body } => {
+                out.push(Node::For {
+                    pat,
+                    iter,
+                    body: apply_block_overrides(body, overrides),
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.into_iter() {
+                    na.push((p, apply_block_overrides(b, overrides)));
+                }
+                out.push(Node::Match { expr, arms: na });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn flatten_blocks(nodes: Vec<Node>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::new();
+    for node in nodes.into_iter() {
+        match node {
+            Node::Block { body, .. } => {
+                for n in flatten_blocks(body).into_iter() {
+                    out.push(n);
+                }
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.into_iter() {
+                    nb.push((c, flatten_blocks(b)));
+                }
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: flatten_blocks(else_body),
+                });
+            }
+            Node::For { pat, iter, body } => {
+                out.push(Node::For {
+                    pat,
+                    iter,
+                    body: flatten_blocks(body),
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.into_iter() {
+                    na.push((p, flatten_blocks(b)));
+                }
+                out.push(Node::Match { expr, arms: na });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn expand_template(
+    nodes: Vec<Node>,
+    cur_path: Option<&str>,
+    stack: &mut Vec<String>,
+    macros: &mut HashMap<String, MacroDef>,
+) -> Result<Vec<Node>, String> {
+    let mut extends_path: Option<String> = None;
+    for n in nodes.iter() {
+        if let Node::Extends(p) = n {
+            if extends_path.is_some() {
+                return Err("duplicate `{% extends %}` tag in template".to_string());
+            }
+            extends_path = Some(p.clone());
+        }
+    }
+    let Some(parent_rel) = extends_path else {
+        return expand_includes(nodes, cur_path, stack, macros);
+    };
+
+    let mut overrides: HashMap<String, Vec<Node>> = HashMap::new();
+    let mut child_macros: Vec<(String, MacroDef)> = Vec::new();
+    for n in nodes.into_iter() {
+        match n {
+            Node::Extends(_) => {}
+            Node::Block { name, body } => {
+                let expanded = expand_includes(body, cur_path, stack, macros)?;
+                overrides.insert(name, expanded);
+            }
+            Node::Macro { name, params, body } => {
+                let expanded = expand_includes(body, cur_path, stack, macros)?;
+                child_macros.push((
+                    name,
+                    MacroDef {
+                        params,
+                        body: expanded,
+                    },
+                ));
+            }
+            Node::Lit(s) if s.trim().is_empty() => {}
+            _ => {
+                return Err(
+                    "child template with `{% extends %}` may only contain `{% block %}` and `{% macro %}` at top level"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let resolved = resolve_rel_path(cur_path, parent_rel.as_str());
+    if stack.iter().any(|p| p == &resolved) {
+        return Err(format!("circular `{{% extends \"{}\" %}}`", resolved));
+    }
+    let parent_src = match read_file(resolved.as_str()) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(format!("failed to extend `{}`: {}", resolved, e.msg));
+        }
+    };
+    let parent_parsed = parse(parent_src.as_str())?;
+    stack.push(resolved.clone());
+    let parent_expanded = expand_template(parent_parsed, Some(resolved.as_str()), stack, macros)?;
+    stack.pop();
+
+    // Child macros override parent macros of the same name.
+    for (name, def) in child_macros.into_iter() {
+        macros.insert(name, def);
+    }
+
+    Ok(apply_block_overrides(parent_expanded, &overrides))
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for c in s.chars() {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(c);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn is_inline_expr(n: &Node) -> bool {
+    match n {
+        Node::Expr { .. } | Node::RawLit(_) => true,
+        _ => false,
+    }
+}
+
+fn apply_whitespace(nodes: Vec<Node>, mode: u8) -> Vec<Node> {
+    if mode == WS_PRESERVE {
+        return nodes;
+    }
+    let len = nodes.len();
+    let mut out: Vec<Node> = Vec::with_capacity(len);
+    for (idx, node) in nodes.iter().enumerate() {
+        match node {
+            Node::Lit(s) => {
+                let processed = if mode == WS_SUPPRESS {
+                    s.trim().to_string()
+                } else {
+                    let mut c = collapse_ws(s.as_str());
+                    let prev_inline = idx > 0 && is_inline_expr(&nodes[idx - 1]);
+                    let next_inline = idx + 1 < len && is_inline_expr(&nodes[idx + 1]);
+                    if !prev_inline && c.starts_with(' ') {
+                        c = c[1..].to_string();
+                    }
+                    if !next_inline && c.ends_with(' ') {
+                        c.pop();
+                    }
+                    c
+                };
+                if !processed.is_empty() {
+                    out.push(Node::Lit(processed));
+                }
+            }
+            Node::RawLit(s) => out.push(Node::RawLit(s.clone())),
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.iter() {
+                    nb.push((c.clone(), apply_whitespace(b.clone(), mode)));
+                }
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: apply_whitespace(else_body.clone(), mode),
+                });
+            }
+            Node::For { pat, iter, body } => {
+                out.push(Node::For {
+                    pat: pat.clone(),
+                    iter: iter.clone(),
+                    body: apply_whitespace(body.clone(), mode),
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.iter() {
+                    na.push((p.clone(), apply_whitespace(b.clone(), mode)));
+                }
+                out.push(Node::Match {
+                    expr: expr.clone(),
+                    arms: na,
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
 }
 
 /// Derives [`Template`](crate::Template) for a struct annotated with
@@ -25,21 +483,22 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
         ));
     }
     let attrs: TemplateAttrs = t.parse_attrs("template")?;
-    let (src, default_html) = match (&attrs.source, &attrs.path) {
+    let (src, default_html, cur_path, ext_str) = match (&attrs.source, &attrs.path) {
         (Some(_), Some(_)) => {
             return Err(Error::at(
                 t,
                 "#[template(...)] accepts either `source` or `path`, not both",
             ));
         }
-        (Some(s), None) => (s.clone(), true),
+        (Some(s), None) => (s.clone(), true, None, None),
         (None, Some(p)) => {
             let text = read_file(p.as_str())?;
             let is_html = p.ends_with(".html")
                 || p.ends_with(".htm")
                 || p.ends_with(".xml")
                 || p.ends_with(".svg");
-            (text, is_html)
+            let ext = file_extension(p.as_str()).map(|s| s.to_string());
+            (text, is_html, Some(p.clone()), ext)
         }
         (None, None) => {
             return Err(Error::at(
@@ -64,8 +523,52 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
         }
         None => default_html,
     };
+    let ws_mode = match &attrs.whitespace {
+        Some(mode) => {
+            if mode == "preserve" {
+                WS_PRESERVE
+            } else if mode == "minimize" {
+                WS_MINIMIZE
+            } else if mode == "suppress" {
+                WS_SUPPRESS
+            } else {
+                return Err(Error::at(
+                    t,
+                    format!(
+                        "unknown whitespace mode `{}` (expected \"preserve\", \"minimize\", or \"suppress\")",
+                        mode
+                    )
+                    .as_str(),
+                ));
+            }
+        }
+        None => WS_PRESERVE,
+    };
 
-    let nodes = parse(src.as_str()).map_err(|msg| Error::at(t, msg.as_str()))?;
+    let parsed = parse(src.as_str()).map_err(|msg| Error::at(t, msg.as_str()))?;
+    let mut stack: Vec<String> = Vec::new();
+    if let Some(cp) = &cur_path {
+        stack.push(cp.replace("\\", "/"));
+    }
+    let mut macros: HashMap<String, MacroDef> = HashMap::new();
+    let expanded = expand_template(
+        parsed,
+        cur_path.as_ref().map(|s| s.as_str()),
+        &mut stack,
+        &mut macros,
+    )
+    .map_err(|msg| Error::at(t, msg.as_str()))?;
+    let flat = flatten_blocks(expanded);
+    let nodes = apply_whitespace(flat, ws_mode);
+    if ws_mode != WS_PRESERVE {
+        let keys: Vec<String> = macros.keys().cloned().collect();
+        for k in keys.iter() {
+            if let Some(m) = macros.get_mut(k) {
+                m.body = apply_whitespace(flatten_blocks(m.body.clone()), ws_mode);
+            }
+        }
+    }
+
     let static_hint = estimate_size(nodes.as_slice());
 
     let mut fields: HashSet<String> = HashSet::new();
@@ -89,23 +592,33 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
         html_escape,
         2,
         &fields,
+        &macros,
+        0,
         &mut scopes,
         &mut body,
     )
     .map_err(|msg| Error::at(t, msg.as_str()))?;
 
-    let method = format!(
-        "fn render_into(&self, __tmpl_out: &mut ::std::string::String) {{\n{}    }}",
-        body
+    let mime = infer_mime_type(ext_str.as_ref().map(|s| s.as_str()), html_escape);
+    let ext_expr = match &ext_str {
+        Some(e) => format!("::std::option::Option::Some({})", quote_str(e.as_str())),
+        None => "::std::option::Option::None".to_string(),
+    };
+
+    let methods = format!(
+        "fn render_into(&self, __tmpl_out: &mut ::std::string::String) {{\n{}    }}\n    fn mime_type(&self) -> &'static str {{\n        {}\n    }}\n    fn extension(&self) -> ::std::option::Option<&'static str> {{\n        {}\n    }}",
+        body,
+        quote_str(mime),
+        ext_expr
     );
-    Ok(t.impl_for("::tmpl::Template", Code::from_text(method.as_str())))
+    Ok(t.impl_for("::tmpl::Template", Code::from_text(methods.as_str())))
 }
 
 fn estimate_size(nodes: &[Node]) -> usize {
     let mut n = 0usize;
     for node in nodes.iter() {
         match node {
-            Node::Lit(s) => n += s.len(),
+            Node::Lit(s) | Node::RawLit(s) => n += s.len(),
             Node::Expr { .. } => n += 16,
             Node::If {
                 branches,
@@ -123,7 +636,9 @@ fn estimate_size(nodes: &[Node]) -> usize {
                     n += estimate_size(b.as_slice());
                 }
             }
-            Node::Let { .. } => {}
+            Node::Block { body, .. } => n += estimate_size(body.as_slice()),
+            Node::Call { .. } => n += 32,
+            Node::Let { .. } | Node::Extends(_) | Node::Include(_) | Node::Macro { .. } => {}
         }
     }
     n
@@ -534,12 +1049,14 @@ fn emit_nodes(
     default_html: bool,
     depth: usize,
     fields: &HashSet<String>,
+    macros: &HashMap<String, MacroDef>,
+    macro_depth: usize,
     scopes: &mut Vec<HashSet<String>>,
     out: &mut String,
 ) -> Result<(), String> {
     for node in nodes.iter() {
         match node {
-            Node::Lit(s) => {
+            Node::Lit(s) | Node::RawLit(s) => {
                 push_indent(out, depth);
                 out.push_str("__tmpl_out.push_str(");
                 out.push_str(quote_str(s.as_str()).as_str());
@@ -582,6 +1099,8 @@ fn emit_nodes(
                         default_html,
                         depth + 1,
                         fields,
+                        macros,
+                        macro_depth,
                         scopes,
                         out,
                     )?;
@@ -596,6 +1115,8 @@ fn emit_nodes(
                         default_html,
                         depth + 1,
                         fields,
+                        macros,
+                        macro_depth,
                         scopes,
                         out,
                     )?;
@@ -616,6 +1137,8 @@ fn emit_nodes(
                     default_html,
                     depth + 1,
                     fields,
+                    macros,
+                    macro_depth,
                     scopes,
                     out,
                 )?;
@@ -645,6 +1168,8 @@ fn emit_nodes(
                         default_html,
                         depth + 2,
                         fields,
+                        macros,
+                        macro_depth,
                         scopes,
                         out,
                     )?;
@@ -676,9 +1201,98 @@ fn emit_nodes(
                     let _ = std::fmt::write(out, format_args!("{};\n", rw));
                 }
             }
+            Node::Call { name, args } => {
+                if macro_depth >= 16 {
+                    return Err(format!(
+                        "macro recursion limit exceeded calling `{}`",
+                        name
+                    ));
+                }
+                let def = match macros.get(name) {
+                    Some(d) => d,
+                    None => return Err(format!("unknown template macro `{}`", name)),
+                };
+                if def.params.len() != args.len() {
+                    return Err(format!(
+                        "template macro `{}` expects {} argument(s), got {}",
+                        name,
+                        def.params.len(),
+                        args.len()
+                    ));
+                }
+                push_indent(out, depth);
+                let mut macro_scope: HashSet<String> = HashSet::new();
+                if def.params.is_empty() {
+                    out.push_str("{\n");
+                } else {
+                    let mut exprs: Vec<String> = Vec::with_capacity(args.len());
+                    for (param, arg) in def.params.iter().zip(args.iter()) {
+                        let rw_arg = rewrite_expr(arg.as_str(), fields, scopes.as_slice());
+                        exprs.push(format!("&({})", rw_arg));
+                        macro_scope.insert(param.clone());
+                    }
+                    let _ =
+                        std::fmt::write(out, format_args!("match ({},) {{\n", exprs.join(", ")));
+                    push_indent(out, depth + 1);
+                    let _ =
+                        std::fmt::write(out, format_args!("({},) => {{\n", def.params.join(", ")));
+                }
+                let inner_depth = if def.params.is_empty() {
+                    depth + 1
+                } else {
+                    depth + 2
+                };
+                // Inside a macro body, only its own parameters (and locals
+                // declared inside the macro) shadow struct fields.
+                let mut inner_scopes: Vec<HashSet<String>> = Vec::new();
+                inner_scopes.push(macro_scope);
+                emit_nodes(
+                    def.body.as_slice(),
+                    default_html,
+                    inner_depth,
+                    fields,
+                    macros,
+                    macro_depth + 1,
+                    &mut inner_scopes,
+                    out,
+                )?;
+                if def.params.is_empty() {
+                    push_indent(out, depth);
+                    out.push_str("}\n");
+                } else {
+                    push_indent(out, depth + 1);
+                    out.push_str("}\n");
+                    push_indent(out, depth);
+                    out.push_str("}\n");
+                }
+            }
+            Node::Block { body, .. } => {
+                emit_nodes(
+                    body.as_slice(),
+                    default_html,
+                    depth,
+                    fields,
+                    macros,
+                    macro_depth,
+                    scopes,
+                    out,
+                )?;
+            }
+            Node::Extends(_) | Node::Include(_) | Node::Macro { .. } => {}
         }
     }
     Ok(())
+}
+
+fn emit_html_fast(expr: &str, depth: usize, out: &mut String) {
+    push_indent(out, depth);
+    let _ = std::fmt::write(
+        out,
+        format_args!(
+            "{{ use ::tmpl::__private::WriteHtmlFallback as _; (&::tmpl::__private::HtmlWrap(&({}))).write_html(__tmpl_out); }}\n",
+            expr
+        ),
+    );
 }
 
 fn emit_expr(
@@ -689,16 +1303,10 @@ fn emit_expr(
     out: &mut String,
 ) -> Result<(), String> {
     if filters.is_empty() {
-        push_indent(out, depth);
         if default_html {
-            let _ = std::fmt::write(
-                out,
-                format_args!(
-                    "::tmpl::__private::write_display(__tmpl_out, &({}));\n",
-                    expr
-                ),
-            );
+            emit_html_fast(expr, depth, out);
         } else {
+            push_indent(out, depth);
             let _ = std::fmt::write(
                 out,
                 format_args!(
@@ -709,7 +1317,7 @@ fn emit_expr(
         }
         return Ok(());
     }
-    // Fast path for single `| safe` or `| escape` / `| e` or `| json`.
+    // Fast paths for single filters (zero intermediate String allocation).
     if filters.len() == 1 {
         let f = filters[0].as_str();
         if f == "safe" {
@@ -724,14 +1332,7 @@ fn emit_expr(
             return Ok(());
         }
         if f == "escape" || f == "e" {
-            push_indent(out, depth);
-            let _ = std::fmt::write(
-                out,
-                format_args!(
-                    "::tmpl::__private::write_display(__tmpl_out, &({}));\n",
-                    expr
-                ),
-            );
+            emit_html_fast(expr, depth, out);
             return Ok(());
         }
         if f == "json" {
@@ -739,7 +1340,18 @@ fn emit_expr(
             let _ = std::fmt::write(
                 out,
                 format_args!(
-                    "::tmpl::__private::write_json_escaped(__tmpl_out, ::tmpl::__private::to_display(&({})).as_str());\n",
+                    "::tmpl::__private::write_json_display(__tmpl_out, &({}));\n",
+                    expr
+                ),
+            );
+            return Ok(());
+        }
+        if f == "urlencode" {
+            push_indent(out, depth);
+            let _ = std::fmt::write(
+                out,
+                format_args!(
+                    "::tmpl::__private::write_url_encoded_display(__tmpl_out, &({}));\n",
                     expr
                 ),
             );
@@ -757,12 +1369,13 @@ fn emit_expr(
             expr
         ),
     );
-    let mut mode: u8 = if default_html { 1 } else { 0 }; // 0=raw, 1=html, 2=json
+    let mut mode: u8 = if default_html { 1 } else { 0 }; // 0=raw, 1=html, 2=json, 3=urlencode
     for flt in filters.iter() {
         match flt.as_str() {
             "safe" => mode = 0,
             "escape" | "e" => mode = 1,
             "json" => mode = 2,
+            "urlencode" => mode = 3,
             "upper" => {
                 push_indent(out, depth + 1);
                 out.push_str("__tmpl_v = __tmpl_v.to_uppercase();\n");
@@ -775,6 +1388,10 @@ fn emit_expr(
                 push_indent(out, depth + 1);
                 out.push_str("__tmpl_v = __tmpl_v.trim().to_string();\n");
             }
+            "filesizeformat" => {
+                push_indent(out, depth + 1);
+                out.push_str("__tmpl_v = ::tmpl::__private::format_filesize(__tmpl_v.as_str());\n");
+            }
             other => {
                 return Err(format!("unknown template filter `{}`", other));
             }
@@ -785,6 +1402,8 @@ fn emit_expr(
         out.push_str("::tmpl::__private::write_escaped(__tmpl_out, __tmpl_v.as_str());\n");
     } else if mode == 2 {
         out.push_str("::tmpl::__private::write_json_escaped(__tmpl_out, __tmpl_v.as_str());\n");
+    } else if mode == 3 {
+        out.push_str("::tmpl::__private::write_url_encoded(__tmpl_out, __tmpl_v.as_str());\n");
     } else {
         out.push_str("__tmpl_out.push_str(__tmpl_v.as_str());\n");
     }
