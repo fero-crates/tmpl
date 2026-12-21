@@ -667,10 +667,8 @@ impl Parser {
 }
 
 fn first_word(s: &str) -> &str {
-    match s.find(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-        Some(i) => &s[..i],
-        None => s,
-    }
+    s.find(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        .map_or(s, |i| &s[..i])
 }
 
 fn find_in_keyword(s: &str) -> Option<usize> {

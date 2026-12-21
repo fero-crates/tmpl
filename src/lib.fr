@@ -6,29 +6,28 @@
 //!
 //! # Template Attributes
 //!
-//! - `source = "..."` or `path = "..."` — inline source string or file path
-//!   relative to the crate root (file changes automatically invalidate the
-//!   build cache).
-//! - `escape = "html"` or `"none"` — override automatic escaping (by default
-//!   enabled for `.html`, `.htm`, `.xml`, `.svg`, and inline `source`).
-//! - `whitespace = "preserve"`, `"minimize"`, or `"suppress"` — global literal
-//!   whitespace control (`{% raw %}` blocks are never altered).
+//! - `source = "..."` or `path = "..."` — inline source string or file path relative to the crate
+//!   root (file changes automatically invalidate the build cache).
+//! - `escape = "html"` or `"none"` — override automatic escaping (by default enabled for `.html`,
+//!   `.htm`, `.xml`, `.svg`, and inline `source`).
+//! - `whitespace = "preserve"`, `"minimize"`, or `"suppress"` — global literal whitespace control
+//!   (`{% raw %}` blocks are never altered).
 //!
 //! # Template Syntax
 //!
-//! - `{{ expr }}` — formats `expr` with `Display` and HTML-escapes the output
-//!   with zero intermediate `String` allocation (numeric and boolean values
-//!   bypass escape scanning automatically).
+//! - `{{ expr }}` — formats `expr` with `Display` and HTML-escapes the output with zero
+//!   intermediate `String` allocation (numeric and boolean values bypass escape scanning
+//!   automatically).
 //! - `{{ expr | safe }}` - writes `expr` verbatim without HTML escaping.
-//! - Built-in chainable filters: `upper`, `lower`, `trim`, `escape` (`e`),
-//!   `safe`, `json`, `urlencode`, and `filesizeformat`.
-//! - `{% extends "base.html" %}` / `{% block name %}...{% endblock %}` / `{{
-//!   super() }}` — multi-level template inheritance.
+//! - Built-in chainable filters: `upper`, `lower`, `trim`, `escape` (`e`), `safe`, `json`,
+//!   `urlencode`, and `filesizeformat`.
+//! - `{% extends "base.html" %}` / `{% block name %}...{% endblock %}` / `{{ super() }}` —
+//!   multi-level template inheritance.
 //! - `{% include "part.html" %}` — compile-time partial file inclusion.
-//! - `{% macro name(a, b) %}...{% endmacro %}` / `{% call name(x, y) %}` —
-//!   reusable parameterized template macros.
-//! - `{% if cond %}...{% else if cond2 %}...{% else %}...{% endif %}` —
-//!   conditionals (supports `if let` and `elif`).
+//! - `{% macro name(a, b) %}...{% endmacro %}` / `{% call name(x, y) %}` — reusable parameterized
+//!   template macros.
+//! - `{% if cond %}...{% else if cond2 %}...{% else %}...{% endif %}` — conditionals (supports `if
+//!   let` and `elif`).
 //! - `{% for pat in iter %}...{% endfor %}` — loops.
 //! - `{% match expr %}{% when pat %}...{% endmatch %}` — pattern matching.
 //! - `{% let pat = expr %}` — local bindings.
@@ -36,18 +35,20 @@
 //! - `{# comment #}` — compile-time comment.
 //! - `{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}` — trim adjacent whitespace.
 
+#![deny(missing_docs)]
+
 #[doc(hidden)]
 pub mod derive;
 mod parse;
 
 pub use self::derive::Template;
 
-/// A compiled template that renders into a [`String`].
+/// A compiled template that renders into a `String`.
 pub trait Template {
     /// Appends the rendered template output to `out`.
     fn render_into(&self, out: &mut String);
 
-    /// Renders the template into a newly allocated [`String`].
+    /// Renders the template into a newly allocated `String`.
     fn render(&self) -> String {
         let mut out = String::new();
         self.render_into(&mut out);

@@ -20,10 +20,9 @@ const WS_MINIMIZE: u8 = 1;
 const WS_SUPPRESS: u8 = 2;
 
 fn file_extension(path: &str) -> Option<&str> {
-    let base = match path.rfind(|c: char| c == '/' || c == '\\') {
-        Some(i) => &path[i + 1..],
-        None => path,
-    };
+    let base = path
+        .rfind(|c: char| c == '/' || c == '\\')
+        .map_or(path, |i| &path[i + 1..]);
     let dot = base.rfind('.')?;
     if dot == 0 || dot + 1 >= base.len() {
         return None;
@@ -1044,6 +1043,7 @@ fn split_match_guard(arm: &str) -> (&str, Option<&str>) {
     (arm.trim(), None)
 }
 
+#[allow(too_many_arguments)]
 fn emit_nodes(
     nodes: &[Node],
     default_html: bool,
