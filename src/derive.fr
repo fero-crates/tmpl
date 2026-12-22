@@ -1208,9 +1208,8 @@ fn emit_nodes(
                         name
                     ));
                 }
-                let def = match macros.get(name) {
-                    Some(d) => d,
-                    None => return Err(format!("unknown template macro `{}`", name)),
+                let Some(def) = macros.get(name) else {
+                    return Err(format!("unknown template macro `{}`", name));
                 };
                 if def.params.len() != args.len() {
                     return Err(format!(

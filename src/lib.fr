@@ -269,9 +269,8 @@ pub mod __private {
     /// file size string (e.g. `"1.5 KB"`).
     pub fn format_filesize(s: &str) -> String {
         let trimmed = s.trim();
-        let n = match trimmed.parse::<u64>() {
-            Ok(v) => v,
-            Err(_) => return s.to_string(),
+        let Ok(n) = trimmed.parse::<u64>() else {
+            return s.to_string();
         };
         if n < 1000 {
             return format!("{} B", n);

@@ -148,18 +148,15 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 }
             }
 
-            let close_at = match find_close(src, inner_start, close0, b'}') {
-                Some(p) => p,
-                None => {
-                    let tag = if kind == b'{' {
-                        "{{"
-                    } else if kind == b'%' {
-                        "{%"
-                    } else {
-                        "{#"
-                    };
-                    return Err(format!("unclosed template tag `{}`", tag));
-                }
+            let Some(close_at) = find_close(src, inner_start, close0, b'}') else {
+                let tag = if kind == b'{' {
+                    "{{"
+                } else if kind == b'%' {
+                    "{%"
+                } else {
+                    "{#"
+                };
+                return Err(format!("unclosed template tag `{}`", tag));
             };
             let mut inner_end = close_at;
             if inner_end > inner_start && b[inner_end - 1] == b'-' {
@@ -396,14 +393,11 @@ fn split_top_commas(s: &str) -> Vec<String> {
 
 fn parse_sig(rest: &str, tag: &str) -> Result<(String, Vec<String>), String> {
     let t = rest.trim();
-    let lp = match t.find('(') {
-        Some(i) => i,
-        None => {
-            return Err(format!(
+    let Some(lp) = t.find('(') else {
+        return Err(format!(
                 "expected `{}(...)` in `{{% {} %}}`",
                 tag, rest
             ));
-        }
     };
     if !t.ends_with(')') {
         return Err(format!("expected closing `)` in `{{% {} {} %}}`", tag, t));
@@ -607,9 +601,8 @@ impl Parser {
 
     fn parse_for(&mut self, st: &str) -> Result<Node, String> {
         let rest = st[3..].trim();
-        let idx = match find_in_keyword(rest) {
-            Some(i) => i,
-            None => return Err(format!("expected `for <pat> in <iter>`, got `{{% {} %}}`", st)),
+        let Some(idx) = find_in_keyword(rest) else {
+            return Err(format!("expected `for <pat> in <iter>`, got `{{% {} %}}`", st));
         };
         let pat = rest[..idx].trim().to_string();
         let iter = rest[idx + 4..].trim().to_string();
