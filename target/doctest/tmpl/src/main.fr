@@ -1,0 +1,36 @@
+// Doctests (made by fero test).
+mod src_lib_fr {
+    // src/lib.fr - crate (line 9)
+    mod m_line_9_crate {
+//line src/lib.fr:10:5
+use tmpl::Template;
+//line src/lib.fr:12:5
+#[derive(Template)]
+#[template(
+    source = "<h1>Hello, {{ name }}!</h1><ul>{% for item in items.iter() %}<li>{{ item }}</li>{% endfor %}</ul>"
+)]
+struct Page<'a> {
+    name: &'a str,
+    items: &'a [&'a str],
+}
+        pub(super) fn run() {
+//line src/lib.fr:11:5
+
+//line src/lib.fr:20:5
+
+let page = Page {
+    name: "Fero & <Friends>",
+    items: &["fast", "safe"],
+};
+assert_eq!(
+    page.render(),
+    "<h1>Hello, Fero &amp; &lt;Friends&gt;!</h1><ul><li>fast</li><li>safe</li></ul>"
+);
+        }
+    }
+    #[test]
+    fn line_9_crate() { m_line_9_crate::run(); }
+
+}
+
+fn main() {}
