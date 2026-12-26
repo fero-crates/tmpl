@@ -1,0 +1,869 @@
+//! Expression identifier rewriting and Fero code emission for compiled
+//! templates.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{expand::MacroDef, parse::Node};
+
+#[derive(Clone, Copy)]
+pub(crate) struct EmitCtx<'a> {
+    pub(crate) default_html: bool,
+    pub(crate) fields: &'a HashSet<String>,
+    pub(crate) macros: &'a HashMap<String, MacroDef>,
+    pub(crate) macro_depth: usize,
+}
+
+pub(crate) fn estimate_size(nodes: &[Node]) -> usize {
+    let mut n = 0usize;
+    for node in nodes.iter() {
+        match node {
+            Node::Lit(s) | Node::RawLit(s) => n += s.len(),
+            Node::Expr { .. } => n += 16,
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                if let Some((_, b)) = branches.first() {
+                    n += estimate_size(b.as_slice());
+                } else {
+                    n += estimate_size(else_body.as_slice());
+                }
+            }
+            Node::For { body, .. } => n += estimate_size(body.as_slice()) * 2,
+            Node::Match { arms, .. } => {
+                if let Some((_, b)) = arms.first() {
+                    n += estimate_size(b.as_slice());
+                }
+            }
+            Node::Block { body, .. } => n += estimate_size(body.as_slice()),
+            Node::Call { .. } => n += 32,
+            Node::Let { .. } | Node::Extends(_) | Node::Include(_) | Node::Macro { .. } => {}
+        }
+    }
+    n
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    let mut k = 0;
+    while k < depth {
+        out.push_str("    ");
+        k += 1;
+    }
+}
+
+pub(crate) fn quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= b'0' && b <= b'9')
+}
+
+fn is_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "_"
+    )
+}
+
+fn is_local(scopes: &[HashSet<String>], name: &str) -> bool {
+    for sc in scopes.iter() {
+        if sc.contains(name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Skips a quoted string (`"..."`) starting at `b[i] == b'"'`, returning the
+/// index right after the closing quote.
+fn skip_string(b: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+        } else if b[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
+/// Attempts to skip a raw string `r#"..."#` starting at `b[i] == b'r'`.
+fn try_skip_raw_string(b: &[u8], i: usize) -> Option<usize> {
+    if b[i] != b'r' {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut hashes = 0usize;
+    while j < b.len() && b[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= b.len() || b[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    while j < b.len() {
+        if b[j] == b'"' {
+            let mut k = 0usize;
+            while k < hashes && j + 1 + k < b.len() && b[j + 1 + k] == b'#' {
+                k += 1;
+            }
+            if k == hashes {
+                return Some(j + 1 + hashes);
+            }
+        }
+        j += 1;
+    }
+    Some(b.len())
+}
+
+/// Skips a char literal (`'x'`, `'é'`, `'\n'`, `'\''`, `'\u{...}'`) starting
+/// at `b[i] == b'\''`, or returns `None` if it is a lifetime (`'a`).
+fn try_skip_char_lit(b: &[u8], i: usize) -> Option<usize> {
+    if b[i] != b'\'' || i + 1 >= b.len() {
+        return None;
+    }
+    if b[i + 1] == b'\\' {
+        let mut j = i + 3;
+        while j < b.len() && b[j] != b'\'' {
+            j += 1;
+        }
+        if j < b.len() {
+            return Some(j + 1);
+        }
+        return None;
+    }
+    let b1 = b[i + 1];
+    let char_len = if b1 < 0x80 {
+        1
+    } else if (b1 & 0xE0) == 0xC0 {
+        2
+    } else if (b1 & 0xF0) == 0xE0 {
+        3
+    } else if (b1 & 0xF8) == 0xF0 {
+        4
+    } else {
+        return None;
+    };
+    if i + 1 + char_len < b.len() && b[i + 1 + char_len] == b'\'' {
+        return Some(i + 2 + char_len);
+    }
+    None
+}
+
+fn next_non_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r') {
+        i += 1;
+    }
+    i
+}
+
+/// Rewrites bare struct field identifiers in a template expression to
+/// `self.<field>` unless shadowed by a local binding (`for`/`let`/`match`) or
+/// appearing in a field/path/struct-literal-key position.
+pub(crate) fn rewrite_expr(
+    expr: &str,
+    fields: &HashSet<String>,
+    scopes: &[HashSet<String>],
+) -> String {
+    let b = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len() + 16);
+    let mut i = 0usize;
+    let mut prev_dot = false;
+    let mut prev_colons = false;
+
+    while i < b.len() {
+        let c = b[i];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            out.push(c as char);
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            let end = skip_string(b, i);
+            out.push_str(&expr[i..end]);
+            i = end;
+            prev_dot = false;
+            prev_colons = false;
+            continue;
+        }
+        if c == b'r' {
+            if let Some(end) = try_skip_raw_string(b, i) {
+                out.push_str(&expr[i..end]);
+                i = end;
+                prev_dot = false;
+                prev_colons = false;
+                continue;
+            }
+        }
+        if c == b'b' && i + 1 < b.len() && b[i + 1] == b'"' {
+            let end = skip_string(b, i + 1);
+            out.push_str(&expr[i..end]);
+            i = end;
+            prev_dot = false;
+            prev_colons = false;
+            continue;
+        }
+        if c == b'b' && i + 1 < b.len() && b[i + 1] == b'\'' {
+            if let Some(end) = try_skip_char_lit(b, i + 1) {
+                out.push_str(&expr[i..end]);
+                i = end;
+                prev_dot = false;
+                prev_colons = false;
+                continue;
+            }
+        }
+        if c == b'\'' {
+            if let Some(end) = try_skip_char_lit(b, i) {
+                out.push_str(&expr[i..end]);
+                i = end;
+                prev_dot = false;
+                prev_colons = false;
+                continue;
+            }
+            // Lifetime token: skip `'ident` intact.
+            let start = i;
+            i += 1;
+            while i < b.len() && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            out.push_str(&expr[start..i]);
+            prev_dot = false;
+            prev_colons = false;
+            continue;
+        }
+        if c >= 0x80 {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] >= 0x80 {
+                i += 1;
+            }
+            out.push_str(&expr[start..i]);
+            prev_dot = false;
+            prev_colons = false;
+            continue;
+        }
+        if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < b.len() && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            let ident = &expr[start..i];
+            let next = next_non_ws(b, i);
+            let next_colons = next + 1 < b.len() && b[next] == b':' && b[next + 1] == b':';
+            let next_single_colon = next < b.len() && b[next] == b':' && !next_colons;
+            let next_bang = next < b.len() && b[next] == b'!';
+            let should_prefix = !prev_dot
+                && !prev_colons
+                && !next_colons
+                && !next_single_colon
+                && !next_bang
+                && !is_keyword(ident)
+                && fields.contains(ident)
+                && !is_local(scopes, ident);
+            if should_prefix {
+                out.push_str("self.");
+            }
+            out.push_str(ident);
+            prev_dot = false;
+            prev_colons = false;
+            continue;
+        }
+        if c == b':' && i + 1 < b.len() && b[i + 1] == b':' {
+            out.push_str("::");
+            i += 2;
+            prev_dot = false;
+            prev_colons = true;
+            continue;
+        }
+        if c == b'.' && i + 1 < b.len() && b[i + 1] == b'.' {
+            out.push_str("..");
+            i += 2;
+            prev_dot = false;
+            prev_colons = false;
+            continue;
+        }
+        out.push(c as char);
+        prev_dot = c == b'.';
+        prev_colons = false;
+        i += 1;
+    }
+    out
+}
+
+/// Extracts local variable names bound by a pattern (e.g. `Some(v)`, `(i, x)`,
+/// `Point { x, y: z }`).
+fn collect_pat_bindings(pat: &str, out: &mut HashSet<String>) {
+    let b = pat.as_bytes();
+    let mut i = 0usize;
+    let mut prev_colons = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            i = skip_string(b, i);
+            prev_colons = false;
+            continue;
+        }
+        if c == b'\'' {
+            if let Some(end) = try_skip_char_lit(b, i) {
+                i = end;
+            } else {
+                i += 1;
+            }
+            prev_colons = false;
+            continue;
+        }
+        if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < b.len() && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            let ident = &pat[start..i];
+            let next = next_non_ws(b, i);
+            let next_colons = next + 1 < b.len() && b[next] == b':' && b[next + 1] == b':';
+            let next_single_colon = next < b.len() && b[next] == b':' && !next_colons;
+            let next_open = next < b.len() && (b[next] == b'(' || b[next] == b'{');
+            let starts_upper = b[start] >= b'A' && b[start] <= b'Z';
+            if !prev_colons
+                && !next_colons
+                && !next_single_colon
+                && !next_open
+                && !starts_upper
+                && !is_keyword(ident)
+            {
+                out.insert(ident.to_string());
+            }
+            prev_colons = false;
+            continue;
+        }
+        if c == b':' && i + 1 < b.len() && b[i + 1] == b':' {
+            i += 2;
+            prev_colons = true;
+            continue;
+        }
+        prev_colons = false;
+        i += 1;
+    }
+}
+
+/// Finds the first top-level `=` (not `==`, `!=`, `<=`, `>=`, `=>`) in `s`.
+fn find_top_eq(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            i = skip_string(b, i);
+            continue;
+        }
+        if c == b'(' || c == b'[' || c == b'{' {
+            depth += 1;
+        } else if c == b')' || c == b']' || c == b'}' {
+            depth -= 1;
+        } else if c == b'=' && depth == 0 {
+            let prev = if i > 0 { b[i - 1] } else { 0 };
+            let next = if i + 1 < b.len() { b[i + 1] } else { 0 };
+            if prev != b'!'
+                && prev != b'<'
+                && prev != b'>'
+                && prev != b'='
+                && next != b'='
+                && next != b'>'
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits a match arm `pat [if guard]` at a top-level `if` keyword.
+pub(crate) fn split_match_guard(arm: &str) -> (&str, Option<&str>) {
+    let b = arm.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            i = skip_string(b, i);
+            continue;
+        }
+        if c == b'\'' {
+            if let Some(end) = try_skip_char_lit(b, i) {
+                i = end;
+                continue;
+            }
+        }
+        if c == b'(' || c == b'[' || c == b'{' {
+            depth += 1;
+        } else if c == b')' || c == b']' || c == b'}' {
+            depth -= 1;
+        } else if depth == 0 && i + 2 <= b.len() && b[i] == b'i' && b[i + 1] == b'f' {
+            let left_ok = i == 0 || !is_ident_cont(b[i - 1]);
+            let right_ok = i + 2 == b.len() || !is_ident_cont(b[i + 2]);
+            if left_ok && right_ok {
+                return (arm[..i].trim(), Some(arm[i + 2..].trim()));
+            }
+        }
+        i += 1;
+    }
+    (arm.trim(), None)
+}
+
+pub(crate) fn emit_nodes(
+    ctx: &EmitCtx,
+    nodes: &[Node],
+    depth: usize,
+    scopes: &mut Vec<HashSet<String>>,
+    out: &mut String,
+) -> Result<(), String> {
+    for node in nodes.iter() {
+        match node {
+            Node::Lit(s) | Node::RawLit(s) => {
+                push_indent(out, depth);
+                out.push_str("__tmpl_out.push_str(");
+                out.push_str(quote_str(s.as_str()).as_str());
+                out.push_str(");\n");
+            }
+            Node::Expr { expr, filters } => {
+                let rw = rewrite_expr(expr.as_str(), ctx.fields, scopes.as_slice());
+                emit_expr(
+                    rw.as_str(),
+                    filters.as_slice(),
+                    ctx.default_html,
+                    depth,
+                    out,
+                )?;
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                for (i, (cond, body)) in branches.iter().enumerate() {
+                    let trimmed = cond.trim();
+                    let mut branch_scope: HashSet<String> = HashSet::new();
+                    let rw_cond = if trimmed.starts_with("let ") {
+                        let rest = trimmed[4..].trim();
+                        if let Some(eq) = find_top_eq(rest) {
+                            let pat = rest[..eq].trim();
+                            let rhs = rest[eq + 1..].trim();
+                            let rw_rhs = rewrite_expr(rhs, ctx.fields, scopes.as_slice());
+                            collect_pat_bindings(pat, &mut branch_scope);
+                            format!("let {} = &({})", pat, rw_rhs)
+                        } else {
+                            rewrite_expr(trimmed, ctx.fields, scopes.as_slice())
+                        }
+                    } else {
+                        rewrite_expr(trimmed, ctx.fields, scopes.as_slice())
+                    };
+                    push_indent(out, depth);
+                    if i == 0 {
+                        let _ = std::fmt::write(out, format_args!("if {} {{\n", rw_cond));
+                    } else {
+                        let _ = std::fmt::write(out, format_args!("}} else if {} {{\n", rw_cond));
+                    }
+                    scopes.push(branch_scope);
+                    emit_nodes(ctx, body.as_slice(), depth + 1, scopes, out)?;
+                    scopes.pop();
+                }
+                if !else_body.is_empty() {
+                    push_indent(out, depth);
+                    out.push_str("} else {\n");
+                    scopes.push(HashSet::new());
+                    emit_nodes(ctx, else_body.as_slice(), depth + 1, scopes, out)?;
+                    scopes.pop();
+                }
+                push_indent(out, depth);
+                out.push_str("}\n");
+            }
+            Node::For { pat, iter, body } => {
+                let rw_iter = rewrite_expr(iter.as_str(), ctx.fields, scopes.as_slice());
+                push_indent(out, depth);
+                let _ = std::fmt::write(out, format_args!("for {} in {} {{\n", pat, rw_iter));
+                let mut loop_scope: HashSet<String> = HashSet::new();
+                collect_pat_bindings(pat.as_str(), &mut loop_scope);
+                scopes.push(loop_scope);
+                emit_nodes(ctx, body.as_slice(), depth + 1, scopes, out)?;
+                scopes.pop();
+                push_indent(out, depth);
+                out.push_str("}\n");
+            }
+            Node::Match { expr, arms } => {
+                let rw_expr = rewrite_expr(expr.as_str(), ctx.fields, scopes.as_slice());
+                push_indent(out, depth);
+                let _ = std::fmt::write(out, format_args!("match &({}) {{\n", rw_expr));
+                for (arm_pat, body) in arms.iter() {
+                    let (pat_only, guard) = split_match_guard(arm_pat.as_str());
+                    let mut arm_scope: HashSet<String> = HashSet::new();
+                    collect_pat_bindings(pat_only, &mut arm_scope);
+                    scopes.push(arm_scope);
+                    push_indent(out, depth + 1);
+                    if let Some(g) = guard {
+                        let rw_g = rewrite_expr(g, ctx.fields, scopes.as_slice());
+                        let _ =
+                            std::fmt::write(out, format_args!("{} if {} => {{\n", pat_only, rw_g));
+                    } else {
+                        let _ = std::fmt::write(out, format_args!("{} => {{\n", pat_only));
+                    }
+                    emit_nodes(ctx, body.as_slice(), depth + 2, scopes, out)?;
+                    scopes.pop();
+                    push_indent(out, depth + 1);
+                    out.push_str("}\n");
+                }
+                push_indent(out, depth);
+                out.push_str("}\n");
+            }
+            Node::Let { stmt } => {
+                let trimmed = stmt.trim();
+                let rest = if trimmed.starts_with("let ") {
+                    trimmed[4..].trim()
+                } else {
+                    trimmed
+                };
+                push_indent(out, depth);
+                if let Some(eq) = find_top_eq(rest) {
+                    let pat = rest[..eq].trim();
+                    let rhs = rest[eq + 1..].trim();
+                    let rw_rhs = rewrite_expr(rhs, ctx.fields, scopes.as_slice());
+                    let _ = std::fmt::write(out, format_args!("let {} = {};\n", pat, rw_rhs));
+                    if let Some(cur) = scopes.last_mut() {
+                        collect_pat_bindings(pat, cur);
+                    }
+                } else {
+                    let rw = rewrite_expr(trimmed, ctx.fields, scopes.as_slice());
+                    let _ = std::fmt::write(out, format_args!("{};\n", rw));
+                }
+            }
+            Node::Call { name, args } => {
+                if ctx.macro_depth >= 16 {
+                    return Err(format!(
+                        "macro recursion limit exceeded calling `{}`",
+                        name
+                    ));
+                }
+                let Some(def) = ctx.macros.get(name) else {
+                    return Err(format!("unknown template macro `{}`", name));
+                };
+                if def.params.len() != args.len() {
+                    return Err(format!(
+                        "template macro `{}` expects {} argument(s), got {}",
+                        name,
+                        def.params.len(),
+                        args.len()
+                    ));
+                }
+                push_indent(out, depth);
+                let mut macro_scope: HashSet<String> = HashSet::new();
+                if def.params.is_empty() {
+                    out.push_str("{\n");
+                } else {
+                    let mut exprs: Vec<String> = Vec::with_capacity(args.len());
+                    for (param, arg) in def.params.iter().zip(args.iter()) {
+                        let rw_arg = rewrite_expr(arg.as_str(), ctx.fields, scopes.as_slice());
+                        exprs.push(format!("&({})", rw_arg));
+                        macro_scope.insert(param.clone());
+                    }
+                    let _ =
+                        std::fmt::write(out, format_args!("match ({},) {{\n", exprs.join(", ")));
+                    push_indent(out, depth + 1);
+                    let _ =
+                        std::fmt::write(out, format_args!("({},) => {{\n", def.params.join(", ")));
+                }
+                let inner_depth = if def.params.is_empty() {
+                    depth + 1
+                } else {
+                    depth + 2
+                };
+                // Inside a macro body, only its own parameters (and locals
+                // declared inside the macro) shadow struct fields.
+                let mut inner_scopes: Vec<HashSet<String>> = Vec::new();
+                inner_scopes.push(macro_scope);
+                let mut next_ctx = *ctx;
+                next_ctx.macro_depth += 1;
+                emit_nodes(
+                    &next_ctx,
+                    def.body.as_slice(),
+                    inner_depth,
+                    &mut inner_scopes,
+                    out,
+                )?;
+                if def.params.is_empty() {
+                    push_indent(out, depth);
+                    out.push_str("}\n");
+                } else {
+                    push_indent(out, depth + 1);
+                    out.push_str("}\n");
+                    push_indent(out, depth);
+                    out.push_str("}\n");
+                }
+            }
+            Node::Block { body, .. } => {
+                emit_nodes(ctx, body.as_slice(), depth, scopes, out)?;
+            }
+            Node::Extends(_) | Node::Include(_) | Node::Macro { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn emit_html_fast(expr: &str, depth: usize, out: &mut String) {
+    push_indent(out, depth);
+    let _ = std::fmt::write(
+        out,
+        format_args!(
+            "{{ use ::tmpl::__private::WriteHtmlFallback as _; (&::tmpl::__private::HtmlWrap(&({}))).write_html(__tmpl_out); }}\n",
+            expr
+        ),
+    );
+}
+
+fn filter_mutates_buf(flt: &str, is_last: bool) -> bool {
+    match flt {
+        "upper" | "lower" | "trim" | "filesizeformat" => true,
+        "escape" | "e" | "json" | "urlencode" => !is_last,
+        _ => false,
+    }
+}
+
+fn emit_expr(
+    expr: &str,
+    filters: &[String],
+    default_html: bool,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    if filters.is_empty() {
+        if default_html {
+            emit_html_fast(expr, depth, out);
+        } else {
+            push_indent(out, depth);
+            let _ = std::fmt::write(
+                out,
+                format_args!(
+                    "::tmpl::__private::write_display_raw(__tmpl_out, &({}));\n",
+                    expr
+                ),
+            );
+        }
+        return Ok(());
+    }
+    // Fast paths for single filters (zero intermediate String allocation).
+    if filters.len() == 1 {
+        let f = filters[0].as_str();
+        if f == "safe" {
+            push_indent(out, depth);
+            let _ = std::fmt::write(
+                out,
+                format_args!(
+                    "::tmpl::__private::write_display_raw(__tmpl_out, &({}));\n",
+                    expr
+                ),
+            );
+            return Ok(());
+        }
+        if f == "escape" || f == "e" {
+            emit_html_fast(expr, depth, out);
+            return Ok(());
+        }
+        if f == "json" {
+            push_indent(out, depth);
+            let _ = std::fmt::write(
+                out,
+                format_args!(
+                    "::tmpl::__private::write_json_display(__tmpl_out, &({}));\n",
+                    expr
+                ),
+            );
+            return Ok(());
+        }
+        if f == "urlencode" {
+            push_indent(out, depth);
+            let _ = std::fmt::write(
+                out,
+                format_args!(
+                    "::tmpl::__private::write_url_encoded_display(__tmpl_out, &({}));\n",
+                    expr
+                ),
+            );
+            return Ok(());
+        }
+    }
+
+    let mut needs_mut = false;
+    for (idx, flt) in filters.iter().enumerate() {
+        if filter_mutates_buf(flt.as_str(), idx + 1 == filters.len()) {
+            needs_mut = true;
+            break;
+        }
+    }
+
+    push_indent(out, depth);
+    out.push_str("{\n");
+    push_indent(out, depth + 1);
+    if needs_mut {
+        let _ = std::fmt::write(
+            out,
+            format_args!(
+                "let mut __tmpl_v = ::tmpl::__private::to_display(&({}));\n",
+                expr
+            ),
+        );
+    } else {
+        let _ = std::fmt::write(
+            out,
+            format_args!(
+                "let __tmpl_v = ::tmpl::__private::to_display(&({}));\n",
+                expr
+            ),
+        );
+    }
+
+    let mut auto_escape = default_html;
+    let mut emitted = false;
+    for (idx, flt) in filters.iter().enumerate() {
+        let is_last = idx + 1 == filters.len();
+        match flt.as_str() {
+            "safe" => {
+                auto_escape = false;
+            }
+            "escape" | "e" => {
+                auto_escape = false;
+                push_indent(out, depth + 1);
+                if is_last {
+                    out.push_str(
+                        "::tmpl::__private::write_escaped(__tmpl_out, __tmpl_v.as_str());\n",
+                    );
+                    emitted = true;
+                } else {
+                    out.push_str(
+                        "__tmpl_v = ::tmpl::__private::escape_html_string(__tmpl_v.as_str());\n",
+                    );
+                }
+            }
+            "json" => {
+                auto_escape = false;
+                push_indent(out, depth + 1);
+                if is_last {
+                    out.push_str(
+                        "::tmpl::__private::write_json_escaped(__tmpl_out, __tmpl_v.as_str());\n",
+                    );
+                    emitted = true;
+                } else {
+                    out.push_str(
+                        "__tmpl_v = ::tmpl::__private::escape_json_string(__tmpl_v.as_str());\n",
+                    );
+                }
+            }
+            "urlencode" => {
+                auto_escape = false;
+                push_indent(out, depth + 1);
+                if is_last {
+                    out.push_str(
+                        "::tmpl::__private::write_url_encoded(__tmpl_out, __tmpl_v.as_str());\n",
+                    );
+                    emitted = true;
+                } else {
+                    out.push_str(
+                        "__tmpl_v = ::tmpl::__private::url_encode_string(__tmpl_v.as_str());\n",
+                    );
+                }
+            }
+            "upper" => {
+                push_indent(out, depth + 1);
+                out.push_str("__tmpl_v = __tmpl_v.to_uppercase();\n");
+            }
+            "lower" => {
+                push_indent(out, depth + 1);
+                out.push_str("__tmpl_v = __tmpl_v.to_lowercase();\n");
+            }
+            "trim" => {
+                push_indent(out, depth + 1);
+                out.push_str("__tmpl_v = __tmpl_v.trim().to_string();\n");
+            }
+            "filesizeformat" => {
+                push_indent(out, depth + 1);
+                out.push_str("__tmpl_v = ::tmpl::__private::format_filesize(__tmpl_v.as_str());\n");
+            }
+            other => {
+                return Err(format!("unknown template filter `{}`", other));
+            }
+        }
+    }
+    if !emitted {
+        push_indent(out, depth + 1);
+        if auto_escape {
+            out.push_str("::tmpl::__private::write_escaped(__tmpl_out, __tmpl_v.as_str());\n");
+        } else {
+            out.push_str("__tmpl_out.push_str(__tmpl_v.as_str());\n");
+        }
+    }
+    push_indent(out, depth);
+    out.push_str("}\n");
+    Ok(())
+}

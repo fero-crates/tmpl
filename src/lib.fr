@@ -61,15 +61,57 @@
 
 #![deny(missing_docs)]
 
+mod codegen;
 #[doc(hidden)]
 pub mod derive;
+mod expand;
 mod parse;
 
 pub use self::derive::Template;
 
 /// A compiled template that renders into a `String`.
+///
+/// Typically implemented automatically via `#[derive(Template)]`.
+///
+/// # Examples
+///
+/// ```
+/// use tmpl::Template;
+///
+/// #[derive(Template)]
+/// #[template(source = "<p>Hello, {{ user }}!</p>")]
+/// struct Greeting<'a> {
+///     user: &'a str,
+/// }
+///
+/// let g = Greeting { user: "A & B" };
+/// assert_eq!(g.render(), "<p>Hello, A &amp; B!</p>");
+/// assert_eq!(g.mime_type(), "text/html; charset=utf-8");
+/// assert_eq!(g.extension(), None);
+/// ```
 pub trait Template {
     /// Appends the rendered template output to `out`.
+    ///
+    /// Prefer this method over [`render`](Template::render) when reusing a
+    /// pre-allocated buffer across repeated renders.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tmpl::Template;
+    ///
+    /// #[derive(Template)]
+    /// #[template(source = "item={{ value }}", escape = "none")]
+    /// struct Item {
+    ///     value: i32,
+    /// }
+    ///
+    /// let mut buf = String::with_capacity(32);
+    /// Item { value: 1 }.render_into(&mut buf);
+    /// buf.push(',');
+    /// Item { value: 2 }.render_into(&mut buf);
+    /// assert_eq!(buf, "item=1,item=2");
+    /// ```
     fn render_into(&self, out: &mut String);
 
     /// Renders the template into a newly allocated `String`.
@@ -240,8 +282,11 @@ pub mod __private {
     }
 
     /// Appends `s` to `out` escaped for embedding inside a JSON string literal
-    /// (without surrounding quotes).
+    /// (without surrounding quotes), escaping all RFC 8259 control characters
+    /// (`U+0000..=U+001F`) as well as `<`, `>`, and `&` for safe HTML
+    /// embedding.
     pub fn write_json_escaped(out: &mut String, s: &str) {
+        const HEX: &[u8] = b"0123456789abcdef";
         for c in s.chars() {
             match c {
                 '"' => out.push_str("\\\""),
@@ -252,9 +297,43 @@ pub mod __private {
                 '<' => out.push_str("\\u003c"),
                 '>' => out.push_str("\\u003e"),
                 '&' => out.push_str("\\u0026"),
-                _ => out.push(c),
+                _ => {
+                    let code = c as u32;
+                    if code == 0x08 {
+                        out.push_str("\\b");
+                    } else if code == 0x0c {
+                        out.push_str("\\f");
+                    } else if code < 0x20 {
+                        out.push_str("\\u00");
+                        out.push(HEX[((code >> 4) & 0x0f) as usize] as char);
+                        out.push(HEX[(code & 0x0f) as usize] as char);
+                    } else {
+                        out.push(c);
+                    }
+                }
             }
         }
+    }
+
+    /// Returns a new `String` with HTML special characters escaped.
+    pub fn escape_html_string(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        write_escaped(&mut out, s);
+        out
+    }
+
+    /// Returns a new `String` escaped for embedding in a JSON string literal.
+    pub fn escape_json_string(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        write_json_escaped(&mut out, s);
+        out
+    }
+
+    /// Returns a new `String` percent-encoded per RFC 3986.
+    pub fn url_encode_string(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        write_url_encoded(&mut out, s);
+        out
     }
 
     /// Appends `s` to `out` using RFC 3986 percent-encoding (unreserved bytes
@@ -299,14 +378,18 @@ pub mod __private {
         if n < 1000 {
             return format!("{} B", n);
         }
-        let units = ["KB", "MB", "GB", "TB"];
+        let units = ["KB", "MB", "GB", "TB", "PB", "EB"];
         let mut val = n as f64 / 1000.0;
         let mut idx = 0usize;
         while val >= 1000.0 && idx + 1 < units.len() {
             val /= 1000.0;
             idx += 1;
         }
-        let tenths = (val * 10.0 + 0.5) as u64;
+        let mut tenths = (val * 10.0 + 0.5) as u64;
+        if tenths >= 10_000 && idx + 1 < units.len() {
+            tenths = (tenths + 500) / 1000;
+            idx += 1;
+        }
         format!("{}.{} {}", tenths / 10, tenths % 10, units[idx])
     }
 
@@ -340,5 +423,62 @@ pub mod __private {
     /// Formats `v` with [`std::fmt::Display`] into a [`String`].
     pub fn to_display<T: fmt::Display + ?Sized>(v: &T) -> String {
         format!("{}", v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::{__private, codegen, parse};
+
+    #[test]
+    fn json_escapes_all_ascii_control_chars() {
+        let mut out = String::new();
+        __private::write_json_escaped(&mut out, "a\0\x01\x08\x0c\x1fb\n\r\t\"\\<>&");
+        assert_eq!(
+            out,
+            "a\\u0000\\u0001\\b\\f\\u001fb\\n\\r\\t\\\"\\\\\\u003c\\u003e\\u0026"
+        );
+    }
+
+    #[test]
+    fn format_filesize_unit_rollover() {
+        assert_eq!(__private::format_filesize("0"), "0 B");
+        assert_eq!(__private::format_filesize("999"), "999 B");
+        assert_eq!(__private::format_filesize("1000"), "1.0 KB");
+        assert_eq!(__private::format_filesize("999949"), "999.9 KB");
+        assert_eq!(__private::format_filesize("999950"), "1.0 MB");
+        assert_eq!(__private::format_filesize("999999"), "1.0 MB");
+        assert_eq!(__private::format_filesize("999999999"), "1.0 GB");
+        assert_eq!(__private::format_filesize("18446744073709551615"), "18.4 EB");
+    }
+
+    #[test]
+    fn utf8_for_header_and_match_guard_do_not_panic() {
+        let nodes = parse::parse("{% for x in \"café\".chars() %}{{ x }}{% endfor %}").unwrap();
+        assert_eq!(nodes.len(), 1);
+
+        // Multi-byte UTF-8 with no ` in ` must return an error, not panic.
+        assert!(parse::parse("{% for café %}{% endfor %}").is_err());
+
+        assert_eq!(codegen::split_match_guard("'é'"), ("'é'", None));
+        assert_eq!(
+            codegen::split_match_guard("'é' if ok"),
+            ("'é'", Some("ok"))
+        );
+        assert_eq!(
+            codegen::split_match_guard("Some('é') if flag"),
+            ("Some('é')", Some("flag"))
+        );
+    }
+
+    #[test]
+    fn rewrite_expr_preserves_utf8_char_literals() {
+        let mut fields = HashSet::new();
+        fields.insert("ch".to_string());
+        let scopes: Vec<HashSet<String>> = Vec::new();
+        let rw = codegen::rewrite_expr("ch == 'é' || ch == '\\''", &fields, scopes.as_slice());
+        assert_eq!(rw, "self.ch == 'é' || self.ch == '\\''");
     }
 }

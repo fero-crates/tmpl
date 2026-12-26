@@ -1,0 +1,29 @@
+//! End-to-end site example demonstrating `#[template(path = ...)]`, template
+//! inheritance (`extends`/`block`/`super()`), partial inclusion (`include`),
+//! parameterized macros (`macro`/`call`), and built-in filters.
+
+use tmpl::Template;
+
+#[derive(Template)]
+#[template(path = "examples/site/templates/child.html")]
+struct ArticlePage<'a> {
+    site_name: &'a str,
+    page_title: &'a str,
+    author: &'a str,
+    artifact_bytes: u64,
+    tags: &'a [&'a str],
+}
+
+fn main() {
+    let page = ArticlePage {
+        site_name: "Fero <Docs>",
+        page_title: "Templates & Escaping",
+        author: "Alice & Bob",
+        artifact_bytes: 1_540_000,
+        tags: &["compile-time", "zero-overhead", "html-safe"],
+    };
+
+    println!("Content-Type: {}", page.mime_type());
+    println!("Extension: {:?}\n", page.extension());
+    print!("{}", page.render());
+}

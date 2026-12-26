@@ -262,3 +262,75 @@ fn primitive_fast_path_urlencode_filesize_and_mime() {
     assert_eq!(plain.mime_type(), "text/plain; charset=utf-8");
     assert_eq!(plain.extension(), None);
 }
+
+#[derive(Template)]
+#[template(
+    source = r#"{% for c in "café".chars() %}{{ c }}{% endfor %}:{% match ch %}{% when 'é' if ok %}accent-ok{% when 'é' %}accent{% when _ %}other{% endmatch %}"#
+)]
+struct Utf8SyntaxTest {
+    ch: char,
+    ok: bool,
+}
+
+#[test]
+fn utf8_in_for_header_and_match_guard() {
+    assert_eq!(
+        Utf8SyntaxTest { ch: 'é', ok: true }.render(),
+        "café:accent-ok"
+    );
+    assert_eq!(
+        Utf8SyntaxTest { ch: 'é', ok: false }.render(),
+        "café:accent"
+    );
+    assert_eq!(
+        Utf8SyntaxTest { ch: 'a', ok: true }.render(),
+        "café:other"
+    );
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"js={{ raw | json | safe }}|ue={{ url | urlencode | upper }}|je={{ raw | json | escape }}|sj={{ raw | safe | json }}|su={{ html | safe | upper }}|ctrl={{ ctrl | json }}"#
+)]
+struct FilterPipelineOrderTest<'a> {
+    raw: &'a str,
+    url: &'a str,
+    html: &'a str,
+    ctrl: &'a str,
+}
+
+#[test]
+fn filter_pipeline_order_and_json_control_chars() {
+    let t = FilterPipelineOrderTest {
+        raw: "a\"<b",
+        url: "a b/c",
+        html: "<b>hi</b>",
+        ctrl: "x\0\x08\x0c\x1fy",
+    };
+    assert_eq!(
+        t.render(),
+        "js=a\\\"\\u003cb|ue=A%20B%2FC|je=a\\&quot;\\u003cb|sj=a\\\"\\u003cb|su=<B>HI</B>|ctrl=x\\u0000\\b\\f\\u001fy"
+    );
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"{{ a | filesizeformat }},{{ b | filesizeformat }},{{ c | filesizeformat }},{{ d | filesizeformat }}"#
+)]
+struct FilesizeRolloverTest {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+#[test]
+fn filesizeformat_rolls_over_cleanly() {
+    let t = FilesizeRolloverTest {
+        a: 999_949,
+        b: 999_950,
+        c: 999_999,
+        d: 999_999_999,
+    };
+    assert_eq!(t.render(), "999.9 KB,1.0 MB,1.0 MB,1.0 GB");
+}

@@ -1,0 +1,425 @@
+//! Template inheritance (`extends`/`block`/`super()`), partial inclusion
+//! (`include`), macro collection, and global whitespace control.
+
+use std::{collections::HashMap, macros::read_file};
+
+use crate::parse::{Node, parse};
+
+pub(crate) const WS_PRESERVE: u8 = 0;
+pub(crate) const WS_MINIMIZE: u8 = 1;
+pub(crate) const WS_SUPPRESS: u8 = 2;
+
+pub(crate) struct MacroDef {
+    pub(crate) params: Vec<String>,
+    pub(crate) body: Vec<Node>,
+}
+
+fn resolve_rel_path(cur_path: Option<&str>, rel: &str) -> String {
+    let rel_norm = rel.replace("\\", "/");
+    let combined = if rel_norm.starts_with('/') {
+        rel_norm.trim_start_matches('/').to_string()
+    } else if let Some(cp) = cur_path {
+        let cp_norm = cp.replace("\\", "/");
+        match cp_norm.rfind('/') {
+            Some(i) => format!("{}/{}", &cp_norm[..i], rel_norm),
+            None => rel_norm,
+        }
+    } else {
+        rel_norm
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                parts.pop();
+            } else {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    parts.join("/")
+}
+
+fn expand_includes(
+    nodes: Vec<Node>,
+    cur_path: Option<&str>,
+    stack: &mut Vec<String>,
+    macros: &mut HashMap<String, MacroDef>,
+) -> Result<Vec<Node>, String> {
+    let mut out: Vec<Node> = Vec::new();
+    for node in nodes.into_iter() {
+        match node {
+            Node::Include(rel) => {
+                let resolved = resolve_rel_path(cur_path, rel.as_str());
+                if stack.iter().any(|p| p == &resolved) {
+                    return Err(format!("circular `{{% include \"{}\"%}}`", resolved));
+                }
+                let src = match read_file(resolved.as_str()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Err(format!("failed to include `{}`: {}", resolved, e.msg));
+                    }
+                };
+                let parsed = parse(src.as_str())?;
+                stack.push(resolved.clone());
+                let expanded = expand_template(parsed, Some(resolved.as_str()), stack, macros)?;
+                stack.pop();
+                for n in expanded.into_iter() {
+                    out.push(n);
+                }
+            }
+            Node::Macro { name, params, body } => {
+                let expanded_body = expand_includes(body, cur_path, stack, macros)?;
+                macros.insert(
+                    name,
+                    MacroDef {
+                        params,
+                        body: expanded_body,
+                    },
+                );
+            }
+            Node::Block { name, body } => {
+                let expanded_body = expand_includes(body, cur_path, stack, macros)?;
+                out.push(Node::Block {
+                    name,
+                    body: expanded_body,
+                });
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.into_iter() {
+                    nb.push((c, expand_includes(b, cur_path, stack, macros)?));
+                }
+                let ne = expand_includes(else_body, cur_path, stack, macros)?;
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: ne,
+                });
+            }
+            Node::For { pat, iter, body } => {
+                let nb = expand_includes(body, cur_path, stack, macros)?;
+                out.push(Node::For {
+                    pat,
+                    iter,
+                    body: nb,
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.into_iter() {
+                    na.push((p, expand_includes(b, cur_path, stack, macros)?));
+                }
+                out.push(Node::Match { expr, arms: na });
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn replace_super(nodes: Vec<Node>, parent_body: &[Node]) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::new();
+    for node in nodes.into_iter() {
+        match node {
+            Node::Expr { expr, filters } if expr.trim() == "super()" && filters.is_empty() => {
+                for p in parent_body.iter() {
+                    out.push(p.clone());
+                }
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.into_iter() {
+                    nb.push((c, replace_super(b, parent_body)));
+                }
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: replace_super(else_body, parent_body),
+                });
+            }
+            Node::For { pat, iter, body } => {
+                out.push(Node::For {
+                    pat,
+                    iter,
+                    body: replace_super(body, parent_body),
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.into_iter() {
+                    na.push((p, replace_super(b, parent_body)));
+                }
+                out.push(Node::Match { expr, arms: na });
+            }
+            Node::Block { name, body } => {
+                out.push(Node::Block {
+                    name,
+                    body: replace_super(body, parent_body),
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn apply_block_overrides(nodes: Vec<Node>, overrides: &HashMap<String, Vec<Node>>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::new();
+    for node in nodes.into_iter() {
+        match node {
+            Node::Block { name, body } => {
+                let resolved_parent = apply_block_overrides(body, overrides);
+                if let Some(child_body) = overrides.get(&name) {
+                    let merged = replace_super(child_body.clone(), resolved_parent.as_slice());
+                    let resolved = apply_block_overrides(merged, overrides);
+                    out.push(Node::Block {
+                        name,
+                        body: resolved,
+                    });
+                } else {
+                    out.push(Node::Block {
+                        name,
+                        body: resolved_parent,
+                    });
+                }
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.into_iter() {
+                    nb.push((c, apply_block_overrides(b, overrides)));
+                }
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: apply_block_overrides(else_body, overrides),
+                });
+            }
+            Node::For { pat, iter, body } => {
+                out.push(Node::For {
+                    pat,
+                    iter,
+                    body: apply_block_overrides(body, overrides),
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.into_iter() {
+                    na.push((p, apply_block_overrides(b, overrides)));
+                }
+                out.push(Node::Match { expr, arms: na });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub(crate) fn flatten_blocks(nodes: Vec<Node>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::new();
+    for node in nodes.into_iter() {
+        match node {
+            Node::Block { body, .. } => {
+                for n in flatten_blocks(body).into_iter() {
+                    out.push(n);
+                }
+            }
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.into_iter() {
+                    nb.push((c, flatten_blocks(b)));
+                }
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: flatten_blocks(else_body),
+                });
+            }
+            Node::For { pat, iter, body } => {
+                out.push(Node::For {
+                    pat,
+                    iter,
+                    body: flatten_blocks(body),
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.into_iter() {
+                    na.push((p, flatten_blocks(b)));
+                }
+                out.push(Node::Match { expr, arms: na });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub(crate) fn expand_template(
+    nodes: Vec<Node>,
+    cur_path: Option<&str>,
+    stack: &mut Vec<String>,
+    macros: &mut HashMap<String, MacroDef>,
+) -> Result<Vec<Node>, String> {
+    let mut extends_path: Option<String> = None;
+    for n in nodes.iter() {
+        if let Node::Extends(p) = n {
+            if extends_path.is_some() {
+                return Err("duplicate `{% extends %}` tag in template".to_string());
+            }
+            extends_path = Some(p.clone());
+        }
+    }
+    let Some(parent_rel) = extends_path else {
+        return expand_includes(nodes, cur_path, stack, macros);
+    };
+
+    let mut overrides: HashMap<String, Vec<Node>> = HashMap::new();
+    let mut child_macros: Vec<(String, MacroDef)> = Vec::new();
+    for n in nodes.into_iter() {
+        match n {
+            Node::Extends(_) => {}
+            Node::Block { name, body } => {
+                let expanded = expand_includes(body, cur_path, stack, macros)?;
+                overrides.insert(name, expanded);
+            }
+            Node::Macro { name, params, body } => {
+                let expanded = expand_includes(body, cur_path, stack, macros)?;
+                child_macros.push((
+                    name,
+                    MacroDef {
+                        params,
+                        body: expanded,
+                    },
+                ));
+            }
+            Node::Lit(s) if s.trim().is_empty() => {}
+            _ => {
+                return Err(
+                    "child template with `{% extends %}` may only contain `{% block %}` and `{% macro %}` at top level"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let resolved = resolve_rel_path(cur_path, parent_rel.as_str());
+    if stack.iter().any(|p| p == &resolved) {
+        return Err(format!("circular `{{% extends \"{}\" %}}`", resolved));
+    }
+    let parent_src = match read_file(resolved.as_str()) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(format!("failed to extend `{}`: {}", resolved, e.msg));
+        }
+    };
+    let parent_parsed = parse(parent_src.as_str())?;
+    stack.push(resolved.clone());
+    let parent_expanded = expand_template(parent_parsed, Some(resolved.as_str()), stack, macros)?;
+    stack.pop();
+
+    // Child macros override parent macros of the same name.
+    for (name, def) in child_macros.into_iter() {
+        macros.insert(name, def);
+    }
+
+    Ok(apply_block_overrides(parent_expanded, &overrides))
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for c in s.chars() {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(c);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn is_inline_expr(n: &Node) -> bool {
+    matches!(n, Node::Expr { .. } | Node::RawLit(_))
+}
+
+pub(crate) fn apply_whitespace(nodes: Vec<Node>, mode: u8) -> Vec<Node> {
+    if mode == WS_PRESERVE {
+        return nodes;
+    }
+    let len = nodes.len();
+    let mut out: Vec<Node> = Vec::with_capacity(len);
+    for (idx, node) in nodes.iter().enumerate() {
+        match node {
+            Node::Lit(s) => {
+                let processed = if mode == WS_SUPPRESS {
+                    s.trim().to_string()
+                } else {
+                    let mut c = collapse_ws(s.as_str());
+                    let prev_inline = idx > 0 && is_inline_expr(&nodes[idx - 1]);
+                    let next_inline = idx + 1 < len && is_inline_expr(&nodes[idx + 1]);
+                    if !prev_inline && c.starts_with(' ') {
+                        c = c[1..].to_string();
+                    }
+                    if !next_inline && c.ends_with(' ') {
+                        c.pop();
+                    }
+                    c
+                };
+                if !processed.is_empty() {
+                    out.push(Node::Lit(processed));
+                }
+            }
+            Node::RawLit(s) => out.push(Node::RawLit(s.clone())),
+            Node::If {
+                branches,
+                else_body,
+            } => {
+                let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
+                for (c, b) in branches.iter() {
+                    nb.push((c.clone(), apply_whitespace(b.clone(), mode)));
+                }
+                out.push(Node::If {
+                    branches: nb,
+                    else_body: apply_whitespace(else_body.clone(), mode),
+                });
+            }
+            Node::For { pat, iter, body } => {
+                out.push(Node::For {
+                    pat: pat.clone(),
+                    iter: iter.clone(),
+                    body: apply_whitespace(body.clone(), mode),
+                });
+            }
+            Node::Match { expr, arms } => {
+                let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
+                for (p, b) in arms.iter() {
+                    na.push((p.clone(), apply_whitespace(b.clone(), mode)));
+                }
+                out.push(Node::Match {
+                    expr: expr.clone(),
+                    arms: na,
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
