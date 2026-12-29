@@ -9,7 +9,7 @@ use crate::{
     codegen::{EmitCtx, emit_nodes, estimate_size, quote_str},
     expand::{
         MacroDef, WS_MINIMIZE, WS_PRESERVE, WS_SUPPRESS, apply_whitespace, expand_template,
-        flatten_blocks,
+        flatten_blocks, trim_ends,
     },
     parse::parse,
 };
@@ -33,11 +33,28 @@ fn file_extension(path: &str) -> Option<&str> {
     Some(&base[dot + 1..])
 }
 
+// What the template makes: the extension of the path in lower case, without
+// one such as .tmpl after it (page.html.tmpl is HTML).
+fn output_extension(path: &str) -> Option<String> {
+    let mut path = path;
+    loop {
+        let ext = file_extension(path)?;
+        let lower = ext.to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "tmpl" | "tpl" | "template" | "jinja" | "jinja2" | "j2" | "askama"
+        ) {
+            return Some(lower);
+        }
+        path = &path[..path.len() - ext.len() - 1];
+    }
+}
+
 fn infer_mime_type(ext: Option<&str>, html_escape: bool) -> &'static str {
     if let Some(e) = ext {
-        let lower = e.to_ascii_lowercase();
-        match lower.as_str() {
+        match e {
             "html" | "htm" => return "text/html; charset=utf-8",
+            "xhtml" => return "application/xhtml+xml; charset=utf-8",
             "xml" => return "application/xml; charset=utf-8",
             "svg" => return "image/svg+xml",
             "json" => return "application/json",
@@ -77,11 +94,11 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
         (Some(s), None) => (s.clone(), true, None, None),
         (None, Some(p)) => {
             let text = read_file(p.as_str())?;
-            let is_html = p.ends_with(".html")
-                || p.ends_with(".htm")
-                || p.ends_with(".xml")
-                || p.ends_with(".svg");
-            let ext = file_extension(p.as_str()).map(|s| s.to_string());
+            let ext = output_extension(p.as_str());
+            let is_html = matches!(
+                ext.as_deref(),
+                Some("html" | "htm" | "xhtml" | "xml" | "svg")
+            );
             (text, is_html, Some(p.clone()), ext)
         }
         (None, None) => {
@@ -143,7 +160,10 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
     )
     .map_err(|msg| Error::at(t, msg.as_str()))?;
     let flat = flatten_blocks(expanded);
-    let nodes = apply_whitespace(flat, ws_mode);
+    let mut nodes = apply_whitespace(flat, ws_mode);
+    if ws_mode == WS_MINIMIZE {
+        nodes = trim_ends(nodes);
+    }
     if ws_mode != WS_PRESERVE {
         let keys: Vec<String> = macros.keys().cloned().collect();
         for k in keys.iter() {

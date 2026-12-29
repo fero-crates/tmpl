@@ -173,25 +173,29 @@ fn replace_super(nodes: Vec<Node>, parent_body: &[Node]) -> Vec<Node> {
     out
 }
 
-fn apply_block_overrides(nodes: Vec<Node>, overrides: &HashMap<String, Vec<Node>>) -> Vec<Node> {
+// (open: the blocks around nodes; one in itself has no end.)
+pub(crate) fn apply_block_overrides(
+    nodes: Vec<Node>,
+    overrides: &HashMap<String, Vec<Node>>,
+    open: &mut Vec<String>,
+) -> Result<Vec<Node>, String> {
     let mut out: Vec<Node> = Vec::new();
     for node in nodes.into_iter() {
         match node {
             Node::Block { name, body } => {
-                let resolved_parent = apply_block_overrides(body, overrides);
-                if let Some(child_body) = overrides.get(&name) {
-                    let merged = replace_super(child_body.clone(), resolved_parent.as_slice());
-                    let resolved = apply_block_overrides(merged, overrides);
-                    out.push(Node::Block {
-                        name,
-                        body: resolved,
-                    });
-                } else {
-                    out.push(Node::Block {
-                        name,
-                        body: resolved_parent,
-                    });
+                if open.contains(&name) {
+                    return Err(format!("`{{% block {} %}}` is inside itself", name));
                 }
+                open.push(name.clone());
+                let mut body = apply_block_overrides(body, overrides, open)?;
+                if let Some(child_body) = overrides.get(&name) {
+                    // (The child's body on its own, so that the parent's put
+                    // in for super() is not done twice.)
+                    let child = apply_block_overrides(child_body.clone(), overrides, open)?;
+                    body = replace_super(child, body.as_slice());
+                }
+                open.pop();
+                out.push(Node::Block { name, body });
             }
             Node::If {
                 branches,
@@ -199,31 +203,31 @@ fn apply_block_overrides(nodes: Vec<Node>, overrides: &HashMap<String, Vec<Node>
             } => {
                 let mut nb: Vec<(String, Vec<Node>)> = Vec::with_capacity(branches.len());
                 for (c, b) in branches.into_iter() {
-                    nb.push((c, apply_block_overrides(b, overrides)));
+                    nb.push((c, apply_block_overrides(b, overrides, open)?));
                 }
                 out.push(Node::If {
                     branches: nb,
-                    else_body: apply_block_overrides(else_body, overrides),
+                    else_body: apply_block_overrides(else_body, overrides, open)?,
                 });
             }
             Node::For { pat, iter, body } => {
                 out.push(Node::For {
                     pat,
                     iter,
-                    body: apply_block_overrides(body, overrides),
+                    body: apply_block_overrides(body, overrides, open)?,
                 });
             }
             Node::Match { expr, arms } => {
                 let mut na: Vec<(String, Vec<Node>)> = Vec::with_capacity(arms.len());
                 for (p, b) in arms.into_iter() {
-                    na.push((p, apply_block_overrides(b, overrides)));
+                    na.push((p, apply_block_overrides(b, overrides, open)?));
                 }
                 out.push(Node::Match { expr, arms: na });
             }
             other => out.push(other),
         }
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn flatten_blocks(nodes: Vec<Node>) -> Vec<Node> {
@@ -336,7 +340,7 @@ pub(crate) fn expand_template(
         macros.insert(name, def);
     }
 
-    Ok(apply_block_overrides(parent_expanded, &overrides))
+    apply_block_overrides(parent_expanded, &overrides, &mut Vec::new())
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -356,32 +360,25 @@ fn collapse_ws(s: &str) -> String {
     out
 }
 
-fn is_inline_expr(n: &Node) -> bool {
-    matches!(n, Node::Expr { .. } | Node::RawLit(_))
-}
-
 pub(crate) fn apply_whitespace(nodes: Vec<Node>, mode: u8) -> Vec<Node> {
     if mode == WS_PRESERVE {
         return nodes;
     }
-    let len = nodes.len();
-    let mut out: Vec<Node> = Vec::with_capacity(len);
-    for (idx, node) in nodes.iter().enumerate() {
+    let mut out: Vec<Node> = Vec::with_capacity(nodes.len());
+    for node in nodes.iter() {
         match node {
             Node::Lit(s) => {
                 let processed = if mode == WS_SUPPRESS {
                     s.trim().to_string()
                 } else {
-                    let mut c = collapse_ws(s.as_str());
-                    let prev_inline = idx > 0 && is_inline_expr(&nodes[idx - 1]);
-                    let next_inline = idx + 1 < len && is_inline_expr(&nodes[idx + 1]);
-                    if !prev_inline && c.starts_with(' ') {
-                        c = c[1..].to_string();
+                    // (One blank stays, or words would be joined.)
+                    let c = collapse_ws(s.as_str());
+                    match out.last() {
+                        Some(Node::Lit(p)) if p.ends_with(' ') && c.starts_with(' ') => {
+                            c[1..].to_string()
+                        }
+                        _ => c,
                     }
-                    if !next_inline && c.ends_with(' ') {
-                        c.pop();
-                    }
-                    c
                 };
                 if !processed.is_empty() {
                     out.push(Node::Lit(processed));
@@ -422,4 +419,15 @@ pub(crate) fn apply_whitespace(nodes: Vec<Node>, mode: u8) -> Vec<Node> {
         }
     }
     out
+}
+
+// The nodes of a template without the blanks it starts and ends with.
+pub(crate) fn trim_ends(mut nodes: Vec<Node>) -> Vec<Node> {
+    if let Some(Node::Lit(s)) = nodes.first_mut() {
+        *s = s.trim_start().to_string();
+    }
+    if let Some(Node::Lit(s)) = nodes.last_mut() {
+        *s = s.trim_end().to_string();
+    }
+    nodes
 }

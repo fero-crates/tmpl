@@ -148,7 +148,13 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 }
             }
 
-            let Some(close_at) = find_close(src, inner_start, close0, b'}') else {
+            // (Quotes in a comment are text.)
+            let close = if kind == b'#' {
+                src[inner_start..].find("#}").map(|k| inner_start + k)
+            } else {
+                find_close(src, inner_start, close0, b'}')
+            };
+            let Some(close_at) = close else {
                 let tag = if kind == b'{' {
                     "{{"
                 } else if kind == b'%' {

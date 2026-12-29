@@ -33,9 +33,11 @@
 //! - `source = "..."` or `path = "..."` — inline source string or file path relative to the crate
 //!   root (file changes automatically invalidate the build cache).
 //! - `escape = "html"` or `"none"` — override automatic escaping (by default enabled for `.html`,
-//!   `.htm`, `.xml`, `.svg`, and inline `source`).
+//!   `.htm`, `.xhtml`, `.xml`, `.svg` in any case, also with a template extension after it as in
+//!   `page.html.tmpl`, and for inline `source`; off for all other files).
 //! - `whitespace = "preserve"`, `"minimize"`, or `"suppress"` — global literal whitespace control
-//!   (`{% raw %}` blocks are never altered).
+//!   (`{% raw %}` blocks are never altered). `"minimize"` makes one blank of each run of
+//!   whitespace, `"suppress"` removes the whitespace around tags.
 //!
 //! # Template Syntax
 //!
@@ -44,7 +46,8 @@
 //!   automatically).
 //! - `{{ expr | safe }}` - writes `expr` verbatim without HTML escaping.
 //! - Built-in chainable filters: `upper`, `lower`, `trim`, `escape` (`e`), `safe`, `json`,
-//!   `urlencode`, and `filesizeformat`.
+//!   `urlencode`, and `filesizeformat`. `json` escapes for the inside of a JSON or JavaScript
+//!   string, in a `<script>` or an HTML attribute (it writes no quotes, `<`, `>` or `&`).
 //! - `{% extends "base.html" %}` / `{% block name %}...{% endblock %}` / `{{ super() }}` —
 //!   multi-level template inheritance.
 //! - `{% include "part.html" %}` — compile-time partial file inclusion.
@@ -283,13 +286,16 @@ pub mod __private {
 
     /// Appends `s` to `out` escaped for embedding inside a JSON string literal
     /// (without surrounding quotes), escaping all RFC 8259 control characters
-    /// (`U+0000..=U+001F`) as well as `<`, `>`, and `&` for safe HTML
-    /// embedding.
+    /// (`U+0000..=U+001F`) as well as `<`, `>`, `&` and both quotes, so that
+    /// it ends no HTML attribute, JavaScript string or `<script>`.
     pub fn write_json_escaped(out: &mut String, s: &str) {
         const HEX: &[u8] = b"0123456789abcdef";
         for c in s.chars() {
             match c {
-                '"' => out.push_str("\\\""),
+                '"' => out.push_str("\\u0022"),
+                '\'' => out.push_str("\\u0027"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
                 '\\' => out.push_str("\\\\"),
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
@@ -393,31 +399,36 @@ pub mod __private {
         format!("{}.{} {}", tenths / 10, tenths % 10, units[idx])
     }
 
+    // (As to_string: half of a value is no output.)
+    fn done(r: fmt::Result) {
+        r.expect("a Display implementation returned an error unexpectedly");
+    }
+
     /// Formats `v` with [`std::fmt::Display`] and appends it to `out` with HTML
     /// escaping (zero temporary `String` allocation).
     pub fn write_display<T: fmt::Display + ?Sized>(out: &mut String, v: &T) {
         let mut w = HtmlEscapeWriter { out };
-        let _ = fmt::write(&mut w, format_args!("{}", v));
+        done(fmt::write(&mut w, format_args!("{}", v)));
     }
 
     /// Formats `v` with [`std::fmt::Display`] and appends it directly to `out`
     /// without escaping (zero temporary `String` allocation).
     pub fn write_display_raw<T: fmt::Display + ?Sized>(out: &mut String, v: &T) {
-        let _ = fmt::write(out, format_args!("{}", v));
+        done(fmt::write(out, format_args!("{}", v)));
     }
 
     /// Formats `v` with [`std::fmt::Display`] and appends it to `out` with JSON
     /// string escaping (zero temporary `String` allocation).
     pub fn write_json_display<T: fmt::Display + ?Sized>(out: &mut String, v: &T) {
         let mut w = JsonEscapeWriter { out };
-        let _ = fmt::write(&mut w, format_args!("{}", v));
+        done(fmt::write(&mut w, format_args!("{}", v)));
     }
 
     /// Formats `v` with [`std::fmt::Display`] and appends it to `out` with URL
     /// percent-encoding (zero temporary `String` allocation).
     pub fn write_url_encoded_display<T: fmt::Display + ?Sized>(out: &mut String, v: &T) {
         let mut w = UrlEncodeWriter { out };
-        let _ = fmt::write(&mut w, format_args!("{}", v));
+        done(fmt::write(&mut w, format_args!("{}", v)));
     }
 
     /// Formats `v` with [`std::fmt::Display`] into a [`String`].
@@ -428,9 +439,21 @@ pub mod __private {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
-    use crate::{__private, codegen, parse};
+    use crate::{__private, codegen, expand, parse};
+
+    #[test]
+    fn a_block_inside_itself_is_an_error() {
+        let base = parse::parse("{% block a %}{% endblock %}").unwrap();
+        let child =
+            parse::parse("{% block b %}<i>{% block a %}y{% endblock %}</i>{% endblock %}").unwrap();
+        let mut overrides = HashMap::new();
+        overrides.insert("a".to_string(), child);
+        overrides.insert("b".to_string(), Vec::new());
+        let r = expand::apply_block_overrides(base, &overrides, &mut Vec::new());
+        assert_eq!(r.err().unwrap(), "`{% block a %}` is inside itself");
+    }
 
     #[test]
     fn json_escapes_all_ascii_control_chars() {
@@ -438,7 +461,7 @@ mod tests {
         __private::write_json_escaped(&mut out, "a\0\x01\x08\x0c\x1fb\n\r\t\"\\<>&");
         assert_eq!(
             out,
-            "a\\u0000\\u0001\\b\\f\\u001fb\\n\\r\\t\\\"\\\\\\u003c\\u003e\\u0026"
+            "a\\u0000\\u0001\\b\\f\\u001fb\\n\\r\\t\\u0022\\\\\\u003c\\u003e\\u0026"
         );
     }
 

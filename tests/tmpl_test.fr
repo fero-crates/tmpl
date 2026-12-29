@@ -99,7 +99,7 @@ fn let_raw_and_json_filter() {
     };
     assert_eq!(
         t.render(),
-        "sum=42; raw={{ not_interpolated }} {% if %}; json=\"a\\\"b\\n\\u003cc\\u003e\""
+        "sum=42; raw={{ not_interpolated }} {% if %}; json=\"a\\u0022b\\n\\u003cc\\u003e\""
     );
 }
 
@@ -309,7 +309,7 @@ fn filter_pipeline_order_and_json_control_chars() {
     };
     assert_eq!(
         t.render(),
-        "js=a\\\"\\u003cb|ue=A%20B%2FC|je=a\\&quot;\\u003cb|sj=a\\\"\\u003cb|su=<B>HI</B>|ctrl=x\\u0000\\b\\f\\u001fy"
+        "js=a\\u0022\\u003cb|ue=A%20B%2FC|je=a\\u0022\\u003cb|sj=a\\u0022\\u003cb|su=<B>HI</B>|ctrl=x\\u0000\\b\\f\\u001fy"
     );
 }
 
@@ -333,4 +333,114 @@ fn filesizeformat_rolls_over_cleanly() {
         d: 999_999_999,
     };
     assert_eq!(t.render(), "999.9 KB,1.0 MB,1.0 MB,1.0 GB");
+}
+
+#[derive(Template)]
+#[template(path = "templates/nested_child.html")]
+struct NestedOverrides {}
+
+#[test]
+fn super_puts_an_overridden_inner_block_in_once() {
+    assert_eq!(NestedOverrides {}.render(), "A[b+B]");
+}
+
+#[derive(Template)]
+#[template(source = r#"one {# 5" disk #}A{# 6" it's #} three{#- " -#} !"#)]
+struct QuotesInComments {}
+
+#[test]
+fn quotes_in_comments_are_text() {
+    assert_eq!(QuotesInComments {}.render(), "one A three!");
+}
+
+#[derive(Template)]
+#[template(path = "templates/ext/page.HTML")]
+struct UpperCaseHtml {
+    v: String,
+}
+
+#[derive(Template)]
+#[template(path = "templates/ext/page.xhtml")]
+struct Xhtml {
+    v: String,
+}
+
+#[derive(Template)]
+#[template(path = "templates/ext/page.html.tmpl")]
+struct HtmlTmpl {
+    v: String,
+}
+
+#[derive(Template)]
+#[template(path = "templates/ext/page.txt.tmpl")]
+struct TextTmpl {
+    v: String,
+}
+
+#[test]
+fn html_is_escaped_whatever_its_extension_looks_like() {
+    let v = "<b>".to_string();
+    let t = UpperCaseHtml { v: v.clone() };
+    assert_eq!(t.render(), "<p>&lt;b&gt;</p>");
+    assert_eq!(t.mime_type(), "text/html; charset=utf-8");
+    assert_eq!(Xhtml { v: v.clone() }.render(), "<p>&lt;b&gt;</p>");
+    let t = HtmlTmpl { v: v.clone() };
+    assert_eq!(t.render(), "<p>&lt;b&gt;</p>");
+    assert_eq!(t.mime_type(), "text/html; charset=utf-8");
+    let t = TextTmpl { v };
+    assert_eq!(t.render(), "<p><b></p>");
+    assert_eq!(t.mime_type(), "text/plain; charset=utf-8");
+}
+
+#[derive(Template)]
+#[template(source = r#"<script>var x = '{{ v | json }}';</script><a data-j="{{ v | json }}">"#)]
+struct JsonInHtml<'a> {
+    v: &'a str,
+}
+
+#[test]
+fn json_ends_no_string_or_attribute() {
+    assert_eq!(
+        JsonInHtml { v: "';a//\" b" }.render(),
+        "<script>var x = '\\u0027;a//\\u0022 b';</script><a data-j=\"\\u0027;a//\\u0022 b\">"
+    );
+}
+
+#[derive(Template)]
+#[template(
+    source = "{% macro m(v) %}<i>{{ v }}</i>{% endmacro %}Hello{% if yes %}  world{% endif %}\n and {# x #} <b>a</b> {% call m(name) %} tail",
+    whitespace = "minimize"
+)]
+struct MinimizeKeepsWords {
+    yes: bool,
+    name: String,
+}
+
+#[test]
+fn minimize_joins_no_words() {
+    let t = MinimizeKeepsWords {
+        yes: true,
+        name: "Bob".to_string(),
+    };
+    assert_eq!(t.render(), "Hello world and <b>a</b> <i>Bob</i> tail");
+}
+
+struct Failing;
+
+impl std::fmt::Display for Failing {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Err(std::fmt::Error)
+    }
+}
+
+#[derive(Template)]
+#[template(source = "a{{ v }}c")]
+struct ShowsFailing {
+    v: Failing,
+}
+
+#[test]
+#[should_panic(expected = "Display")]
+fn an_error_of_display_is_not_dropped() {
+    ShowsFailing { v: Failing }.render();
 }
