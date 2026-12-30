@@ -149,7 +149,7 @@ pub fn template_derive(t: &TypeInfo) -> Result<Code, Error> {
     let parsed = parse(src.as_str()).map_err(|msg| Error::at(t, msg.as_str()))?;
     let mut stack: Vec<String> = Vec::new();
     if let Some(cp) = &cur_path {
-        stack.push(cp.replace("\\", "/"));
+        stack.push(cp.replace('\\', "/"));
     }
     let mut macros: HashMap<String, MacroDef> = HashMap::new();
     let expanded = expand_template(

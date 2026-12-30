@@ -15,11 +15,11 @@ pub(crate) struct MacroDef {
 }
 
 fn resolve_rel_path(cur_path: Option<&str>, rel: &str) -> String {
-    let rel_norm = rel.replace("\\", "/");
+    let rel_norm = rel.replace('\\', "/");
     let combined = if rel_norm.starts_with('/') {
         rel_norm.trim_start_matches('/').to_string()
     } else if let Some(cp) = cur_path {
-        let cp_norm = cp.replace("\\", "/");
+        let cp_norm = cp.replace('\\', "/");
         match cp_norm.rfind('/') {
             Some(i) => format!("{}/{}", &cp_norm[..i], rel_norm),
             None => rel_norm,
